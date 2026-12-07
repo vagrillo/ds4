@@ -201,6 +201,20 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         if (tool == DS4_HELP_DS4 || tool == DS4_HELP_BENCH) {
             opt(fp, c, "--expert-profile FILE", "Metal-only: write routed expert locality/cache simulation JSON.");
         }
+        if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
+            opt(fp, c, "--moe-experts N", "Qwen4 MoE: raise the routed experts per token above the native top-K (0 = native).");
+            opt(fp, c, "--moe-expert-threshold F", "Keep experts while their router probability >= F x p(rank N/2), floored at N/4. 0 = fixed N.");
+            opt(fp, c, "--moe-expert-decay-end F", "Influence of the last extra expert: linear 0.99..F before renormalization. Default: 0.50");
+            opt(fp, c, "--moe-no-expert-decay", "Give experts above the native top-K full influence.");
+            opt(fp, c, "--moe-expert-layer-start N", "First decoder layer the expansion applies to. Default: 0");
+            opt(fp, c, "--moe-expert-layer-end N", "Last decoder layer the expansion applies to. Default: all");
+            opt(fp, c, "--moe-expert-attn-filter MODE", "all, full (softmax-attention layers only) or linear (GDN layers only). Default: all");
+            opt(fp, c, "--moe-expert-no-prefill", "Pause the expansion on prompt-sized batches.");
+            opt(fp, c, "--moe-liquid", "Grow the expert budget per token while a router-indecision index stays high.");
+            opt(fp, c, "--moe-liquid-rules RULES", "Ladder bands \"start-end:t0:tn:topE,...\", e.g. \"3-39:0.8:0.7:20\".");
+            opt(fp, c, "--moe-liquid-index INDEX", "tail_rel (default), tail or entropy.");
+            opt(fp, c, "--moe-expert-stats-every N", "Print per-layer experts/token every N generated tokens (0 disables). Default: 128");
+        }
     }
     fputc('\n', fp);
 }

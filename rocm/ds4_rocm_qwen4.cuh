@@ -4,6 +4,7 @@
  * Included by ds4_rocm.cu to share the established ROCm allocation lifetime. */
 
 #include "../ds4_qwen4_vision.h"
+#include "../ds4_moe_expansion.h"
 #include <hip/hip_bfloat16.h>
 
 namespace qwen4_rocm {
@@ -415,7 +416,8 @@ static uint64_t expert_row_bytes(unsigned type, unsigned K) {
 
 __global__ void router(int *selected, float *weights, const float *logits,
         const float *x, const char *gate, float *shared_gate,
-        unsigned NE, unsigned NS, unsigned K, unsigned type) {
+        unsigned NE, unsigned NS, unsigned K, unsigned type,
+        const ds4_moe_route_cfg cfg, unsigned *acc) {
     const unsigned t = blockIdx.x, tid = threadIdx.x;
     __shared__ float p[512], maxima[256], red[32];
     __shared__ unsigned ids[256];
@@ -432,6 +434,11 @@ __global__ void router(int *selected, float *weights, const float *logits,
     for (unsigned e = tid; e < NE; e += 256) { p[e] = expf(logits[(uint64_t)t * NE + e] - mx); ps += p[e]; }
     const float total = block_sum(ps, red);
     for (unsigned e = tid; e < NE; e += 256) p[e] /= total;
+    /* Full-router entropy for the liquid ladder, computed before the ranking
+     * below poisons the chosen entries of p[]. */
+    float h = 0;
+    for (unsigned e = tid; e < NE; e += 256) if (p[e] > 0.0f) h -= p[e] * logf(p[e]);
+    const float entropy = block_sum(h, red) / logf((float)NE);
     if (K) {
         float v = 0;
         for (unsigned i = tid; i < K; i += 256) v += scalar(gate, i, type) * x[(uint64_t)t * K + i];
@@ -459,6 +466,56 @@ __global__ void router(int *selected, float *weights, const float *logits,
         }
         __syncthreads();
     }
+    /* Routed-expert expansion (ds4_moe_expansion.h), rank-ordered weights in
+     * hand.  With an all-off cfg this whole block is skipped and the renorm
+     * below sees exactly the stock selection. */
+    if (!tid) {
+        unsigned c = NS;
+        if (cfg.liquid) {
+            /* Ladder: start at the native budget, add one rank while the
+             * indecision index of the current budget stays above threshold.
+             * t0 judges the first check, tn every later one. */
+            float kept = 0;
+            for (unsigned j = 0; j < cfg.k_native; j++) kept += weights[(uint64_t)t * NS + j];
+            c = cfg.k_native;
+            for (;;) {
+                float idx;
+                if (cfg.liquid == DS4_MOE_LIQUID_TAIL + 1) idx = 1.0f - kept;
+                else if (cfg.liquid == DS4_MOE_LIQUID_ENTROPY + 1) idx = entropy;
+                else {
+                    idx = weights[(uint64_t)t * NS + c - 1] > 0.0f
+                        ? (1.0f - kept) / weights[(uint64_t)t * NS + c - 1] : 1.0f;
+                    if (idx > 1.0f) idx = 1.0f;
+                }
+                if (idx <= (c == cfg.k_native ? cfg.liquid_t0 : cfg.liquid_tn) || c >= NS) break;
+                kept += weights[(uint64_t)t * NS + c];
+                c++;
+            }
+        } else if (cfg.threshold > 0.0f) {
+            /* Keep while the probability stays above threshold x p(rank NS/2);
+             * the top NS/4 ranks are the floor every token retains. */
+            const float p_ref = weights[(uint64_t)t * NS + (NS / 2 - 1)];
+            c = NS / 4 ? NS / 4 : 1;
+            while (c < NS && weights[(uint64_t)t * NS + c] >= cfg.threshold * p_ref) c++;
+        }
+        /* Extra ranks fade in: linear influence 0.99..decay_end across the
+         * full slot count, applied to the raw probability before the
+         * renormalization so the trained top-K keep the output scale. */
+        if (NS > cfg.k_native && cfg.k_native && !cfg.no_decay)
+            for (unsigned j = cfg.k_native; j < c; j++) {
+                const float f = NS - cfg.k_native > 1
+                    ? (float)(j - cfg.k_native) / (float)(NS - cfg.k_native - 1) : 0.5f;
+                weights[(uint64_t)t * NS + j] *= 0.99f + (cfg.decay_end - 0.99f) * f;
+            }
+        /* Dropped slots mirror slot 0's expert at weight 0: downstream kernels
+         * always read valid data and skip slots with a zero-weight test. */
+        for (unsigned j = c; j < NS; j++) {
+            weights[(uint64_t)t * NS + j] = 0.0f;
+            selected[(uint64_t)t * NS + j] = selected[(uint64_t)t * NS];
+        }
+        if (acc) atomicAdd(acc, c);
+    }
+    __syncthreads();
     if (tid < NS) {
         float denom = 0;
         for (unsigned s = 0; s < NS; s++) denom += weights[(uint64_t)t * NS + s];
@@ -478,7 +535,7 @@ __device__ __forceinline__ float moe_accumulate(float acc, float4 w, float4 x) {
 }
 
 template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false, unsigned WIDTH = 0>
-__global__ void moe_mv(float *out, const float *x, const int *selected,
+__global__ void moe_mv(float *out, const float *x, const int *selected, const float *rw,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned shared_type, unsigned NE, unsigned NS, unsigned K, unsigned M,
         uint64_t rb, uint64_t srb) {
@@ -496,6 +553,13 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     const bool shared = slot == NS;
     const unsigned stride = NS + (shared_type != UINT_MAX);
     const uint64_t pair = (uint64_t)t * stride + slot;
+    /* Cut by the router: publish zero so the reduce folds nothing, and skip
+     * the expert matvec.  Uniform per block (slot and t come from blockIdx),
+     * so the early return cannot split a syncthreads. */
+    if (!shared && rw && rw[(uint64_t)t * NS + slot] == 0.0f) {
+        if (!(threadIdx.x & 31)) out[pair * M + row] = 0.0f;
+        return;
+    }
     const float *xt = x + (DOWN ? pair : t) * K;
     float a = 0, b = 0;
     if (shared) {
@@ -532,14 +596,14 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     if (!(threadIdx.x & 31)) out[pair * M + row] = DOWN ? a : silu(a) * b;
 }
 
-static int moe_mv_dispatch(float *out, const float *x, const int *sel,
+static int moe_mv_dispatch(float *out, const float *x, const int *sel, const float *rw,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE_WIDTH(TYPE, BF16, DOWN_K, UP_K) \
-    if (down) moe_mv<TYPE, true, BF16, DOWN_K><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
-    else moe_mv<TYPE, false, BF16, UP_K><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
+    if (down) moe_mv<TYPE, true, BF16, DOWN_K><<<grid,128,0,0>>>(out,x,sel,rw,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
+    else moe_mv<TYPE, false, BF16, UP_K><<<grid,128,0,0>>>(out,x,sel,rw,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
 #define QWEN_MOE_CALL(TYPE, BF16) QWEN_MOE_WIDTH(TYPE, BF16, 0, 0)
 #define QWEN_MOE(TYPE) case TYPE: QWEN_MOE_CALL(TYPE, false); break
     switch (type) {
@@ -575,12 +639,15 @@ __global__ void moe_reduce(float *out, float *R, const float *inj, const float *
     for (unsigned s = 0; s < hc; s++) R[((uint64_t)t * hc + s) * D + d] += inject[s] * v;
 }
 
-__global__ void expert_lists(int *lists, int *counts, const int *selected,
+__global__ void expert_lists(int *lists, int *counts, const int *selected, const float *rw,
         unsigned pairs, unsigned NE, unsigned cap) {
     __shared__ unsigned counters[512];
     for (unsigned e = threadIdx.x; e < NE; e += blockDim.x) counters[e] = 0;
     __syncthreads();
     for (unsigned p = threadIdx.x; p < pairs; p += blockDim.x) {
+        /* Slots the router cut carry weight 0: they never enter the tiled
+         * GEMMs' per-expert token lists. */
+        if (rw && rw[p] == 0.0f) continue;
         const unsigned e = (unsigned)selected[p];
         if (e < NE) {
             const unsigned i = atomicAdd(counters + e, 1u);
@@ -2258,46 +2325,72 @@ extern "C" int ds4_gpu_qwen4_q8_pair_tensor(ds4_gpu_tensor *o0, ds4_gpu_tensor *
 
 extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights,
         const ds4_gpu_tensor *logits, const ds4_gpu_tensor *x, const void *map, uint64_t size,
-        uint64_t off, uint32_t type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS) {
+        uint64_t off, uint32_t type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS,
+        const ds4_moe_route_cfg *cfg, ds4_gpu_tensor *acc, uint32_t acc_index) {
     using namespace qwen4_rocm;
-    if (!T || !NE || NE > 512 || !NS || NS > NE || NS > 32 ||
+    if (!T || !NE || NE > 512 || !NS || NS > NE || NS > 32 || !cfg ||
         !tensor(sel, (uint64_t)T*NS*4) || !tensor(weights, (uint64_t)T*NS*4) || !tensor(logits, (uint64_t)T*NE*4)) return 0;
     const char *wg = K ? weight(map, size, off, row_bytes(type, K)) : NULL;
     if (K && (!wg || !tensor(x, (uint64_t)T*K*4) || !tensor(sg, (uint64_t)T*4))) return 0;
     router<<<T,256,0,0>>>((int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr,
-        K ? (const float *)x->ptr : NULL, wg, K ? (float *)sg->ptr : NULL, NE, NS, K, type);
+        K ? (const float *)x->ptr : NULL, wg, K ? (float *)sg->ptr : NULL, NE, NS, K, type, *cfg,
+        acc ? (unsigned *)acc->ptr + acc_index : NULL);
     return launched();
 }
 
+extern "C" ds4_gpu_tensor *ds4_gpu_qwen4_moe_stats_alloc(uint32_t n) {
+    if (!n) return NULL;
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc((uint64_t)n * 4);
+    if (!t) return NULL;
+    if (hipMemsetAsync(t->ptr, 0, (uint64_t)n * 4, 0) != hipSuccess) {
+        ds4_gpu_tensor_free(t);
+        return NULL;
+    }
+    (void)hipDeviceSynchronize();
+    return t;
+}
+
+extern "C" int ds4_gpu_qwen4_moe_stats_read(ds4_gpu_tensor *acc, uint32_t *host, uint32_t n) {
+    if (!acc || !host || !n) return 0;
+    if (hipMemcpy(host, acc->ptr, (uint64_t)n * 4, hipMemcpyDeviceToHost) != hipSuccess) return 0;
+    if (hipMemsetAsync(acc->ptr, 0, (uint64_t)n * 4, 0) != hipSuccess) return 0;
+    (void)hipDeviceSynchronize();
+    return 1;
+}
+
 extern "C" int ds4_gpu_qwen4_moe_mid_tensor(ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
-        const ds4_gpu_tensor *sel, const void *map, uint64_t size, uint64_t go, uint64_t uo,
-        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M,
-        uint64_t sgo, uint64_t suo, uint32_t st) {
+        const ds4_gpu_tensor *sel, const ds4_gpu_tensor *rw, const void *map, uint64_t size,
+        uint64_t go, uint64_t uo, uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K,
+        uint32_t M, uint64_t sgo, uint64_t suo, uint32_t st) {
     using namespace qwen4_rocm;
     const unsigned NO = NS + (st != UINT_MAX);
     if (!T || !NE || !NS || !K || !M || !tensor(mid, (uint64_t)T*NO*M*4) ||
-        !tensor(x, (uint64_t)T*K*4) || !tensor(sel, (uint64_t)T*NS*4)) return 0;
+        !tensor(x, (uint64_t)T*K*4) || !tensor(sel, (uint64_t)T*NS*4) ||
+        (rw && !tensor(rw, (uint64_t)T*NS*4))) return 0;
     const uint64_t bytes = expert_row_bytes(type, K)*M*NE, sb = row_bytes(st, K)*M;
     const char *g = weight(map,size,go,bytes), *u = weight(map,size,uo,bytes);
     const char *sg = st != UINT_MAX ? weight(map,size,sgo,sb) : NULL;
     const char *su = st != UINT_MAX ? weight(map,size,suo,sb) : NULL;
     if (!g || !u || (st != UINT_MAX && (!sg || !su))) return 0;
     return moe_mv_dispatch((float *)mid->ptr,(const float *)x->ptr,(const int *)sel->ptr,
+                           rw ? (const float *)rw->ptr : NULL,
                            g,u,sg,su,type,st,NE,T,NS,K,M,false);
 }
 
 extern "C" int ds4_gpu_qwen4_moe_down_tensor(ds4_gpu_tensor *part, const ds4_gpu_tensor *mid,
-        const ds4_gpu_tensor *sel, const void *map, uint64_t size, uint64_t off,
+        const ds4_gpu_tensor *sel, const ds4_gpu_tensor *rw, const void *map, uint64_t size, uint64_t off,
         uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M,
         uint64_t so, uint32_t st) {
     using namespace qwen4_rocm;
     const unsigned NO = NS + (st != UINT_MAX);
     if (!T || !NE || !NS || !K || !M || !tensor(part,(uint64_t)T*NO*M*4) ||
-        !tensor(mid,(uint64_t)T*NO*K*4) || !tensor(sel,(uint64_t)T*NS*4)) return 0;
+        !tensor(mid,(uint64_t)T*NO*K*4) || !tensor(sel,(uint64_t)T*NS*4) ||
+        (rw && !tensor(rw,(uint64_t)T*NS*4))) return 0;
     const char *w = weight(map,size,off,expert_row_bytes(type,K)*M*NE);
     const char *sw = st != UINT_MAX ? weight(map,size,so,row_bytes(st,K)*M) : NULL;
     if (!w || (st != UINT_MAX && !sw)) return 0;
     return moe_mv_dispatch((float *)part->ptr,(const float *)mid->ptr,(const int *)sel->ptr,
+                           rw ? (const float *)rw->ptr : NULL,
                            w,NULL,sw,NULL,type,st,NE,T,NS,K,M,true);
 }
 
@@ -2319,11 +2412,14 @@ extern "C" int ds4_gpu_qwen4_moe_reduce_tensor(ds4_gpu_tensor *out, const ds4_gp
 }
 
 extern "C" int ds4_gpu_qwen4_moe_build_lists_tensor(ds4_gpu_tensor *lists, ds4_gpu_tensor *counts,
-        const ds4_gpu_tensor *sel, uint32_t T, uint32_t NS, uint32_t NE, uint32_t cap) {
+        const ds4_gpu_tensor *sel, const ds4_gpu_tensor *rw, uint32_t T, uint32_t NS, uint32_t NE,
+        uint32_t cap) {
     using namespace qwen4_rocm;
     if (!T || !NS || NS > NE || !NE || NE > 512 || cap < T || (uint64_t)T*NS > INT_MAX ||
-        !tensor(lists,(uint64_t)NE*cap*4) || !tensor(counts,(uint64_t)NE*4) || !tensor(sel,(uint64_t)T*NS*4)) return 0;
-    expert_lists<<<1,256,0,0>>>((int *)lists->ptr,(int *)counts->ptr,(const int *)sel->ptr,T*NS,NE,cap);
+        !tensor(lists,(uint64_t)NE*cap*4) || !tensor(counts,(uint64_t)NE*4) || !tensor(sel,(uint64_t)T*NS*4) ||
+        (rw && !tensor(rw,(uint64_t)T*NS*4))) return 0;
+    expert_lists<<<1,256,0,0>>>((int *)lists->ptr,(int *)counts->ptr,(const int *)sel->ptr,
+        rw ? (const float *)rw->ptr : NULL,T*NS,NE,cap);
     return launched();
 }
 

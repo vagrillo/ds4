@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "ds4.h"
+#include "ds4_moe_expansion.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_image.h"
@@ -1068,6 +1069,12 @@ static bool ds4_qwen4_layer_is_ple(uint32_t il) {
 static bool ds4_qwen4_layer_is_nextn(uint32_t il) {
     return ds4_model_is_qwen4() && DS4_N_NEXTN_PREDICT != 0 &&
            il + DS4_N_NEXTN_PREDICT >= DS4_N_LAYER;
+}
+
+/* Decoder blocks the expansion can scope to: the MTP tail never counts. */
+static uint32_t ds4_qwen4_decoder_layers(void) {
+    if (DS4_N_LAYER <= DS4_N_NEXTN_PREDICT) return DS4_N_LAYER;
+    return DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -60701,10 +60708,13 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(sel_tokens, T * g->sel_stride);
     QWEN4_ALLOC(n_sel, T);
     QWEN4_ALLOC(router, T * DS4_N_EXPERT);
-    QWEN4_ALLOC(selected, T * DS4_N_EXPERT_USED);
-    QWEN4_ALLOC(weights, T * DS4_N_EXPERT_USED);
-    QWEN4_ALLOC(mid, T * (DS4_N_EXPERT_USED + 1u) * DS4_N_FF_EXP);
-    QWEN4_ALLOC(part, T * (DS4_N_EXPERT_USED + 1u) * E);
+    /* Slot buffers follow the expansion's largest budget so an expanded layer
+     * reuses the same arena (unexpanded layers just use the first K slots). */
+    const uint32_t slots = ds4_moe_expansion_max_slots();
+    QWEN4_ALLOC(selected, T * slots);
+    QWEN4_ALLOC(weights, T * slots);
+    QWEN4_ALLOC(mid, T * (slots + 1u) * DS4_N_FF_EXP);
+    QWEN4_ALLOC(part, T * (slots + 1u) * E);
     QWEN4_ALLOC(sh_gate_logit, T);
     QWEN4_ALLOC(moe_lists, (uint64_t)DS4_N_EXPERT * T);
     QWEN4_ALLOC(moe_counts, DS4_N_EXPERT);
@@ -61336,6 +61346,67 @@ static bool qwen4_moe_profile_boundary(bool enabled, double *last, double *elaps
     return glm_graph_begin_commands_if_needed();
 }
 
+/* Experts/token accumulator of the routed-expert expansion: one device
+ * counter per decoder layer.  Unlike the scratch arena it survives passes;
+ * the host reads and clears it on the reporting interval
+ * (DS4_MOE_EXPERT_STATS_EVERY, default 128 tokens, 0 disables printing). */
+static ds4_gpu_tensor *g_qwen4_moe_acc;
+static uint32_t *g_qwen4_moe_acc_host;
+static uint32_t g_qwen4_moe_acc_n;
+static uint32_t g_qwen4_moe_stats_tokens;
+
+static uint32_t qwen4_moe_stats_every(void) {
+    static int32_t every = -1;
+    if (every < 0) {
+        const char *e = getenv("DS4_MOE_EXPERT_STATS_EVERY");
+        every = e ? atoi(e) : 128;
+    }
+    return every < 0 ? 0u : (uint32_t)every;
+}
+
+/* Device counter for the layer the router is about to serve, NULL when the
+ * expansion or the stats are off.  Allocated on first use. */
+static ds4_gpu_tensor *qwen4_moe_stats_acc(void) {
+    if (!ds4_moe_expansion_stats_on()) return NULL;
+    if (!g_qwen4_moe_acc) {
+        const uint32_t n = ds4_qwen4_decoder_layers();
+        g_qwen4_moe_acc = ds4_gpu_qwen4_moe_stats_alloc(n);
+        if (g_qwen4_moe_acc) {
+            g_qwen4_moe_acc_n = n;
+            g_qwen4_moe_acc_host = xmalloc(n * sizeof(uint32_t));
+        }
+    }
+    return g_qwen4_moe_acc;
+}
+
+static void qwen4_moe_stats_window(uint32_t tokens) {
+    g_qwen4_moe_stats_tokens += tokens;
+    const uint32_t every = qwen4_moe_stats_every();
+    if (!every || g_qwen4_moe_stats_tokens < every || !g_qwen4_moe_acc) return;
+    if (!ds4_gpu_qwen4_moe_stats_read(g_qwen4_moe_acc, g_qwen4_moe_acc_host, g_qwen4_moe_acc_n))
+        return;
+    for (uint32_t i = 0; i < g_qwen4_moe_acc_n; i++)
+        ds4_moe_expansion_stats_note(i, g_qwen4_moe_acc_host[i]);
+    ds4_moe_expansion_stats_note_tokens(g_qwen4_moe_stats_tokens);
+    g_qwen4_moe_stats_tokens = 0;
+    fprintf(stderr, "ds4: experts/token:");
+    double sum = 0;
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < g_qwen4_moe_acc_n; i++) {
+        const double avg = ds4_moe_expansion_stats_layer_avg(i);
+        /* Layers outside the expansion never feed a counter: 0 means not
+         * expanded, so the line lists only the layers that route wider. */
+        if (avg <= 0) continue;
+        fprintf(stderr, " L%u:%.1f", i, avg);
+        sum += avg;
+        shown++;
+    }
+    if (shown)
+        fprintf(stderr, " | mean %.1f (over %u tokens)\n",
+                sum / shown, ds4_moe_expansion_stats_tokens());
+    ds4_moe_expansion_stats_reset();
+}
+
 static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                 uint32_t il, uint32_t T, bool last_only) {
 #ifndef DS4_HAS_QWEN4_METAL
@@ -61344,10 +61415,26 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     const bool profile = !g->ssd_streaming && T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
     double elapsed[7] = {0}, last = 0;
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
+    /* Expansion plan, per layer: slot count, threshold cut and liquid ladder
+     * (see ds4_moe_expansion.h).  A prompt-sized batch counts as prefill for
+     * the no-prefill pause.  The slot count ns replaces the native budget in
+     * every kernel call below, so an unexpanded layer is exactly stock. */
+#ifdef DS4_HAS_QWEN4_METAL
+    const uint32_t mm_min = 64u;
+#else
+    /* At 64 rows the BF16 tile still costs about as much as the row kernel
+     * on GB10 and gfx1151. By 256 rows each expert has enough work to reuse it. */
+    const uint32_t mm_min = l->ffn_gate_exps->type == DS4_TENSOR_BF16 ? 64u : 8u;
+#endif
+    bool moe_stats_note = false;
+    const ds4_moe_route_cfg moe_cfg = ds4_moe_plan_for_layer(il, ds4_qwen4_layer_is_linear(il),
+                                                             T > mm_min, &moe_stats_note);
+    const uint32_t ns = moe_cfg.n_slots;
     bool ok = qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T) &&
               ds4_gpu_qwen4_router_topk_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
                                                l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
-                                               DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
+                                               DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, ns, &moe_cfg,
+                                               moe_stats_note ? qwen4_moe_stats_acc() : NULL, il) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
     ds4_gpu_tensor **fields[] = {
         &g->mixed, &g->selected, &g->weights, &g->sh_gate_logit, &g->R, &g->inj,
@@ -61360,8 +61447,8 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
          * injection has a chunk matrix per row; mid/part/blk remain scratch. */
         const uint64_t row_bytes[] = {
             (uint64_t)DS4_N_EMBD * sizeof(float),
-            (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t),
-            (uint64_t)DS4_N_EXPERT_USED * sizeof(float),
+            (uint64_t)ns * sizeof(int32_t),
+            (uint64_t)ns * sizeof(float),
             sizeof(float),
             (uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float),
             (uint64_t)DS4_N_HC * DS4_QWEN4_HC_CHUNKS * DS4_N_HC * sizeof(float),
@@ -61388,13 +61475,6 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
      * choices each over 512 experts, so an expert averages a third of a token
      * and the tiles run nearly empty.  Above this row count the GEMM wins;
      * below it the per-token expert path does, by 4% at sixteen rows. */
-#ifdef DS4_HAS_QWEN4_METAL
-    const uint32_t mm_min = 64u;
-#else
-    /* At 64 rows the BF16 tile still costs about as much as the row kernel
-     * on GB10 and gfx1151. By 256 rows each expert has enough work to reuse it. */
-    const uint32_t mm_min = l->ffn_gate_exps->type == DS4_TENSOR_BF16 ? 64u : 8u;
-#endif
     const bool mm = T > mm_min &&
         (DS4_N_EMBD % 64u) == 0 && (DS4_N_FF_EXP % 64u) == 0 &&
         qwen4_expert_type_has_mm(l->ffn_gate_exps->type) &&
@@ -61455,13 +61535,13 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
 #endif
     if (mm) {
         if (ok) {
-            ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
+            ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, g->weights, T, ns,
                                                       DS4_N_EXPERT, g->cap_tokens) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[1]) &&
                  ds4_gpu_qwen4_moe_mm_mid_tensor(g->mid, g->mixed, g->moe_lists, g->moe_counts, m->map, m->size,
                                                  l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
-                                                 l->ffn_gate_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
-                                                 DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens) &&
+                                                 l->ffn_gate_exps->type, DS4_N_EXPERT, T, ns,
+                                                 ns, DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[2]) &&
                  qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
                  qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
@@ -61471,7 +61551,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         if (ok) {
             ok = ds4_gpu_qwen4_moe_mm_down_tensor(g->part, g->mid, g->moe_lists, g->moe_counts, m->map, m->size,
                                                   l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, DS4_N_EXPERT, T,
-                                                  DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_FF_EXP, DS4_N_EMBD,
+                                                  ns, ns, DS4_N_FF_EXP, DS4_N_EMBD,
                                                   g->cap_tokens) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[4]) &&
                  qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T) &&
@@ -61479,7 +61559,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         }
         if (ok) {
             ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out, g->R, g->inj,
-                                                 T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_HC) != 0 &&
+                                                 T, ns, ns, DS4_N_EMBD, DS4_N_HC) != 0 &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[6]);
         }
         if (profile) fprintf(stderr,
@@ -61510,22 +61590,22 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
          (l->ffn_down_exps->type == DS4_TENSOR_Q4_K && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && T <= mm_min)) &&
         getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
     if (ok && grouped) {
-        ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
+        ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, g->weights, T, ns,
                                                   DS4_N_EXPERT, g->cap_tokens) &&
              ds4_gpu_qwen4_moe_mid_grouped_tensor(g->mid, g->mixed, g->selected, g->moe_lists, g->moe_counts,
                                                   g->cap_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
                                                   l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
-                                                  DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP) &&
+                                                  ns, DS4_N_EMBD, DS4_N_FF_EXP) &&
              ds4_gpu_qwen4_moe_down_grouped_tensor(g->part, g->mid, g->selected, g->moe_lists, g->moe_counts,
                                                    g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
-                                                   l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
+                                                   l->ffn_down_exps->type, DS4_N_EXPERT, T, ns,
                                                    DS4_N_FF_EXP, DS4_N_EMBD);
     } else
 #endif
     if (ok) {
         ok = ds4_gpu_qwen4_moe_mid_tensor(g->mid, g->mixed, g->selected, m->map, m->size, l->ffn_gate_exps->abs_offset,
                                           l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
-                                          DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP,
+                                          ns, DS4_N_EMBD, DS4_N_FF_EXP,
                                           shared_dense ? 0u : l->ffn_gate_shexp->abs_offset,
                                           shared_dense ? 0u : l->ffn_up_shexp->abs_offset,
                                           shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type) != 0;
@@ -61535,7 +61615,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
             getenv("DS4_QWEN4_NO_DOWN_REDUCE") == NULL) {
             ok = ds4_gpu_qwen4_moe_down_reduce_tensor(g->blk, g->mid, g->selected, g->weights, g->sh_gate_logit,
                                                         g->R, g->inj, m->map, m->size, l->ffn_down_exps->abs_offset,
-                                                        l->ffn_down_exps->type, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+                                                        l->ffn_down_exps->type, DS4_N_EXPERT, ns,
                                                         DS4_N_FF_EXP, DS4_N_EMBD, l->ffn_down_shexp->abs_offset,
                                                         l->ffn_down_shexp->type, DS4_N_HC) != 0;
             goto done;
@@ -61543,15 +61623,19 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
 #endif
         ok = ok &&
              ds4_gpu_qwen4_moe_down_tensor(g->part, g->mid, g->selected, m->map, m->size, l->ffn_down_exps->abs_offset,
-                                           l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED, DS4_N_FF_EXP,
+                                           l->ffn_down_exps->type, DS4_N_EXPERT, T, ns, DS4_N_FF_EXP,
                                            DS4_N_EMBD, shared_dense ? 0u : l->ffn_down_shexp->abs_offset,
                                            shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
     }
     if (ok) {
         ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit,
-                                             shared_dense ? g->sh_out : NULL, g->R, g->inj, T, DS4_N_EXPERT_USED,
-                                             DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
+                                             shared_dense ? g->sh_out : NULL, g->R, g->inj, T, ns,
+                                             ns + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
     }
+    /* The last decoder layer of a pass closes the stats window, so every
+     * layer of the pass has contributed its kept counts. */
+    if (ok && il + 1u == ds4_qwen4_decoder_layers())
+        qwen4_moe_stats_window(T);
 done:
     if (last_only) {
         if (bound) {
@@ -70902,10 +70986,11 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
     free(p); free(sel); free(o); free(gate); free(q); free(qg);
 }
 
-static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const float *x, float *out) {
+static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                          const float *x, float *out) {
     const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED, F = DS4_N_FF_EXP;
     float *logits = xmalloc(NE * sizeof(float));
-    double *prob = xmalloc(NE * sizeof(double));
+    float *prob = xmalloc(NE * sizeof(float));
     const uint32_t down_width = (uint32_t)l->ffn_down_exps->dim[0];
     float *g = xcalloc(down_width, sizeof(float));
     float *u = xmalloc(F * sizeof(float));
@@ -70913,25 +70998,23 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
     qwen4_ref_matvec(m, l->ffn_gate_inp, x, logits);
     double mx = -DBL_MAX, sum = 0.0;
     for (uint32_t e = 0; e < NE; e++) if (logits[e] > mx) mx = logits[e];
-    for (uint32_t e = 0; e < NE; e++) { prob[e] = exp((double)logits[e] - mx); sum += prob[e]; }
-    for (uint32_t e = 0; e < NE; e++) prob[e] /= sum;
-    int sel[DS4_MAX_EXPERT_USED];
-    double wsum = 0.0;
-    for (uint32_t i = 0; i < K; i++) {
-        int best = -1;
-        for (uint32_t e = 0; e < NE; e++) {
-            bool used = false;
-            for (uint32_t j = 0; j < i; j++) used |= sel[j] == (int)e;
-            if (!used && (best < 0 || prob[e] > prob[best])) best = (int)e;
-        }
-        if (best < 0) ds4_die("Qwen3.8 router selected more experts than available");
-        sel[i] = best;
-        wsum += prob[best];
-    }
+    for (uint32_t e = 0; e < NE; e++) { prob[e] = (float)exp((double)logits[e] - mx); sum += prob[e]; }
+    for (uint32_t e = 0; e < NE; e++) prob[e] = (float)(prob[e] / sum);
+    /* Routing follows the expansion plan and mirrors the GPU kernels' float
+     * math: the selection is shared with them on purpose, so kernel-vs-
+     * reference tests compare the same rule. */
+    const ds4_moe_route_cfg cfg = ds4_moe_plan_for_layer(il, ds4_qwen4_layer_is_linear(il),
+                                                         false, NULL);
+    uint32_t sel[DS4_MOE_ROUTER_SLOT_CAP];
+    float w[DS4_MOE_ROUTER_SLOT_CAP];
+    const uint32_t ns = ds4_moe_select_experts(prob, NE, &cfg, sel, w);
+    float wsum = 0.0f;
+    for (uint32_t i = 0; i < ns; i++) wsum += w[i];
     for (uint32_t d = 0; d < E; d++) out[d] = 0.0f;
-    for (uint32_t i = 0; i < K; i++) {
-        const uint32_t e = (uint32_t)sel[i];
-        const float wgt = (float)(prob[e] / wsum);
+    for (uint32_t i = 0; i < ns; i++) {
+        if (w[i] <= 0.0f) continue;
+        const uint32_t e = sel[i];
+        const float wgt = w[i] / wsum;
         qwen4_ref_matvec_rows(m, l->ffn_gate_exps, (uint64_t)e * F, F, x, g);
         qwen4_ref_matvec_rows(m, l->ffn_up_exps, (uint64_t)e * F, F, x, u);
         for (uint32_t f = 0; f < F; f++) g[f] = silu(g[f]) * u[f];
@@ -70961,7 +71044,7 @@ static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t i
     else qwen4_ref_attention(m, l, il, st, mixed, pos, blk);
     qwen4_ref_hc_combine(R, blk, inj);
     qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
-    qwen4_ref_moe(m, l, mixed, blk);
+    qwen4_ref_moe(m, l, il, mixed, blk);
     qwen4_ref_hc_combine(R, blk, inj);
 }
 
@@ -71036,7 +71119,7 @@ static void qwen4_ref_mtp(const ds4_model *m, const ds4_weights *w, qwen4_ref_st
     qwen4_ref_attention(m, l, il, st, mixed, idx, blk);
     qwen4_ref_hc_combine(R, blk, inj);
     qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
-    qwen4_ref_moe(m, l, mixed, blk);
+    qwen4_ref_moe(m, l, il, mixed, blk);
     qwen4_ref_hc_combine(R, blk, inj);
     if (R_out) memcpy(R_out, R, hc_dim * sizeof(float));
     if (logits) {
@@ -74329,6 +74412,58 @@ static int ds4_engine_open_internal(ds4_engine **out,
     if (e->backend == DS4_BACKEND_METAL)
         ds4_gpu_set_model_untracked_default(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41);
 #endif
+    /* Routed-expert budget expansion: qwen4 families only, resident weights
+     * on one GPU (the streaming and multi-GPU paths address experts by the
+     * native top-K). */
+    if (ds4_model_is_qwen4() && (opt->moe.experts || opt->moe.liquid)) {
+        if (opt->inspect_only) {
+            fprintf(stderr, "ds4: --moe-experts is not available with --inspect\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->ssd_streaming || opt->tp.role != DS4_TP_NONE || opt->cuda_tensor_parallel ||
+            (gpu_cfg && gpu_cfg->n_gpus > 1)) {
+            fprintf(stderr, "ds4: --moe-experts requires one GPU with resident weights "
+                            "(no --ssd-streaming, no tensor parallelism)\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        char moe_err[192];
+        if (ds4_moe_expansion_configure(&opt->moe, ds4_qwen4_decoder_layers(),
+                                        DS4_N_EXPERT, DS4_N_EXPERT_USED,
+                                        DS4_MOE_ROUTER_SLOT_CAP, moe_err, sizeof(moe_err))) {
+            fprintf(stderr, "%s\n", moe_err);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        const uint32_t n_max = ds4_moe_expansion_max_slots();
+        fprintf(stderr,
+                "ds4: routed experts per token: %u (model default %u; ranks %u..%u get linear "
+                "influence decay 0.99..%.2f)\n",
+                n_max, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + 1, n_max,
+                opt->moe.no_expert_decay ? 1.0f
+                    : opt->moe.expert_decay_end > 0.0f && opt->moe.expert_decay_end < 0.99f
+                        ? opt->moe.expert_decay_end : 0.50f);
+        if (opt->moe.expert_threshold > 0.0f)
+            fprintf(stderr,
+                    "ds4: expert threshold: keep while p >= %.2f x p(rank %u), floor %u expert%s\n",
+                    opt->moe.expert_threshold, n_max / 2, n_max / 4 ? n_max / 4 : 1,
+                    (n_max / 4 ? n_max / 4 : 1) == 1 ? "" : "s");
+        if (opt->moe.liquid)
+            fprintf(stderr, "ds4: liquid ladder: %s index, rules \"%s\"\n",
+                    opt->moe.liquid_index == DS4_MOE_LIQUID_TAIL ? "tail"
+                    : opt->moe.liquid_index == DS4_MOE_LIQUID_ENTROPY ? "entropy" : "tail_rel",
+                    opt->moe.liquid_rules);
+        if (opt->moe.layer_start || opt->moe.layer_end < ds4_qwen4_decoder_layers() - 1)
+            fprintf(stderr, "ds4: expansion layers %u..%u%s\n", opt->moe.layer_start,
+                    opt->moe.layer_end,
+                    opt->moe.attn_filter == DS4_MOE_ATTN_FULL ? ", full-attention layers only"
+                    : opt->moe.attn_filter == DS4_MOE_ATTN_LINEAR ? ", linear-attention layers only"
+                    : "");
+    }
     /* A sampled Qwen4 reply must use the same target distribution with MTP. */
     if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && e->glm_mtp)
         e->dspark_exact_sampling = true;

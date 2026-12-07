@@ -1220,6 +1220,10 @@ static void test_ple(arena_t *a, uint32_t E, uint32_t T, uint32_t tap_type) {
 
 /* ---- router ---- */
 
+/* Stock routing plan: k_native 0 makes every expansion step inert, whatever
+ * slot count the surrounding test runs with. */
+static const ds4_moe_route_cfg moe_off_cfg = {0u, 0u, 0.0f, 0.50f, 0u, 0u, 0.0f, 0.0f};
+
 static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
     const uint32_t E = 2560;
     double *gate_w;
@@ -1231,7 +1235,7 @@ static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
     ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * k * 4);
     ds4_gpu_tensor *gw = upload(NULL, (uint64_t)T * k);
     ds4_gpu_tensor *gsg = upload(NULL, T);
-    require_ok(ds4_gpu_qwen4_router_topk_tensor(gsel, gw, gl, gx, a->base, a->size, gate_off, 0u, E, gsg, T, NE, k), "router");
+    require_ok(ds4_gpu_qwen4_router_topk_tensor(gsel, gw, gl, gx, a->base, a->size, gate_off, 0u, E, gsg, T, NE, k, &moe_off_cfg, NULL, 0), "router");
     char name[96];
     {
         double *ref = malloc(T * sizeof(double));
@@ -1281,6 +1285,71 @@ static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
     snprintf(name, sizeof(name), "router NE=%u k=%u T=%u: softmax top-k", NE, k, T);
     printf("  %-44s ok  max|d|=%.2e\n", name, worst);
     free(w); free(sel); ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gl); free(logits);
+}
+
+/* Expanded router: the kernel's threshold cut, liquid ladder and expansion
+ * decay must match the shared host rule ds4_moe_select_experts on the same
+ * probabilities, slot for slot. */
+static void test_router_expansion(arena_t *a, uint32_t NE, uint32_t K, uint32_t NS,
+                                  float threshold, uint32_t liquid, float t0, float tn) {
+    const uint32_t E = 2560, T = 16;
+    double *gate_w;
+    const uint64_t gate_off = arena_f32(a, E, &gate_w, -0.05f, 0.05f);
+    float *x = rand_vec((uint64_t)T * E, 1.0f);
+    float *logits = rand_vec((uint64_t)T * NE, 3.0f);
+    ds4_gpu_tensor *gl = upload(logits, (uint64_t)T * NE);
+    ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
+    ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * NS * 4);
+    ds4_gpu_tensor *gw = upload(NULL, (uint64_t)T * NS);
+    ds4_gpu_tensor *gsg = upload(NULL, T);
+    ds4_gpu_tensor *gacc = upload(NULL, 1);
+    ds4_moe_route_cfg cfg = {NS, K, threshold, 0.50f, 0u, liquid, t0, tn};
+    require_ok(ds4_gpu_qwen4_router_topk_tensor(gsel, gw, gl, gx, a->base, a->size, gate_off, 0u, E, gsg,
+                                                T, NE, NS, &cfg, gacc, 0), "expansion router");
+    int32_t *sel = malloc((uint64_t)T * NS * 4);
+    require_ok(ds4_gpu_tensor_read(gsel, 0, sel, (uint64_t)T * NS * 4), "expansion read");
+    float *w = download(gw, (uint64_t)T * NS);
+    uint32_t *acc = download(gacc, 1);
+    double worst = 0.0;
+    uint32_t kept_sum = 0;
+    for (uint32_t t = 0; t < T; t++) {
+        float *p = malloc(NE * sizeof(float));
+        double mx = -1e300, sum = 0.0;
+        for (uint32_t e = 0; e < NE; e++) if (logits[t * NE + e] > mx) mx = logits[t * NE + e];
+        for (uint32_t e = 0; e < NE; e++) { p[e] = (float)exp(logits[t * NE + e] - mx); sum += p[e]; }
+        for (uint32_t e = 0; e < NE; e++) p[e] = (float)(p[e] / sum);
+        uint32_t rsel[DS4_MOE_ROUTER_SLOT_CAP];
+        float rw[DS4_MOE_ROUTER_SLOT_CAP];
+        const uint32_t kept = ds4_moe_select_experts(p, NE, &cfg, rsel, rw);
+        kept_sum += kept;
+        /* Renormalize the reference weights like the kernel does. */
+        float wsum = 0;
+        for (uint32_t i = 0; i < NS; i++) wsum += rw[i];
+        for (uint32_t i = 0; i < NS; i++) {
+            if (sel[t * NS + i] != (int32_t)rsel[i]) {
+                fprintf(stderr, "expansion router: token %u slot %u expert %d != %u (kept %u)\n",
+                        t, i, sel[t * NS + i], rsel[i], kept);
+                exit(1);
+            }
+            const double d = fabs(w[t * NS + i] - (wsum ? rw[i] / wsum : 0.0f));
+            if (d > worst) worst = d;
+        }
+        free(p);
+    }
+    /* The per-layer stats counter sums the kept counts over the tokens. */
+    if (acc[0] != kept_sum) {
+        fprintf(stderr, "expansion router: stats counter %u != kept sum %u\n", acc[0], kept_sum);
+        exit(1);
+    }
+    if (worst > 1e-6) { fprintf(stderr, "expansion router weights max|d| %.3e\n", worst); exit(1); }
+    char name[128];
+    snprintf(name, sizeof(name), "expansion router NE=%u K=%u N=%u thr=%.2f liquid=%u",
+             NE, K, NS, threshold, liquid);
+    printf("  %-44s ok  max|d|=%.2e\n", name, worst);
+    free(w); free(sel); free(acc);
+    ds4_gpu_tensor_free(gacc); ds4_gpu_tensor_free(gsg); ds4_gpu_tensor_free(gx);
+    ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gl);
+    free(x); free(logits); free(gate_w);
 }
 
 /* ---- attention + indexer ---- */
@@ -1854,9 +1923,9 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gsg = upload(sgate, T);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * E);
     const uint32_t shared_type = q8 ? 8u : 0u;
-    require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, a->base, a->size, gate_off, up_off, wtype, NE, T, slots, E, F,
+    require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, NULL, a->base, a->size, gate_off, up_off, wtype, NE, T, slots, E, F,
                                             sg_off, su_off, shared_type), "moe mid");
-    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, dtype, NE, T, slots, F, E,
+    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, NULL, a->base, a->size, down_off, dtype, NE, T, slots, F, E,
                                              sd_off, shared_type), "moe down");
     if ((dtype == 10u || dtype == 39u) && getenv("DS4_TEST_QWEN4_MV_EXACT")) {
         /* Specialized decode row kernels must match the generic dispatch bit
@@ -1884,9 +1953,9 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
                 setenv("DS4_QWEN4_MOE_MV_NR", nr[mode], 1);
                 setenv("DS4_QWEN4_MOE_MV_NSG", nsg[mode], 1);
             }
-            require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, a->base, a->size,
+            require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, NULL, a->base, a->size,
                 gate_off, up_off, wtype, NE, T, slots, E, F, sg_off, su_off, shared_type), "exact mid");
-            require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size,
+            require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, NULL, a->base, a->size,
                 down_off, dtype, NE, T, slots, F, E, sd_off, shared_type), "exact down");
             require_ok(ds4_gpu_tensor_read(gmid, 0, am, nm * sizeof(float)) &&
                        ds4_gpu_tensor_read(gpart, 0, ap, np * sizeof(float)), "exact read");
@@ -1911,7 +1980,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
             for (uint32_t mode = 0; mode < 3u; mode++) {
                 if (mode == 2u) unsetenv("DS4_QWEN4_MOE_DOWN_PREFETCH");
                 else setenv("DS4_QWEN4_MOE_DOWN_PREFETCH", mode ? "1" : "0", 1);
-                require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size,
+                require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, NULL, a->base, a->size,
                     down_off, dtype, NE, T, slots, F, E, sd_off, shared_type), "down prefetch dispatch");
                 require_ok(ds4_gpu_tensor_read(gpart, 0, mode ? ap : bp, np * sizeof(float)), "down prefetch read");
                 if (mode) check_exact_f32(spec ? "MXFP4 down prefetch/default, specialized" :
@@ -1923,7 +1992,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
         free(bp); free(ap);
     }
     if (dtype == 10u) {
-        require_ok(!ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off,
+        require_ok(!ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, NULL, a->base, a->size, down_off,
                     dtype, NE, T, slots, F + 1u, E, 0, UINT32_MAX),
                    "Q2_K down rejects a partial activation group");
     }
@@ -1959,7 +2028,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
         ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc((uint64_t)NE * 4);
         ds4_gpu_tensor *gmid2 = upload(NULL, (uint64_t)T * slots * F);
         ds4_gpu_tensor *gpart2 = upload(NULL, (uint64_t)T * slots * E);
-        require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, T), "moe lists");
+        require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, NULL, T, slots, NE, T), "moe lists");
         require_ok(ds4_gpu_qwen4_moe_mm_mid_tensor(gmid2, gx, glists, gcounts, a->base, a->size, gate_off, up_off, wtype,
                                                    NE, T, slots, slots, E, F, T), "moe mm mid");
         require_ok(ds4_gpu_qwen4_moe_mm_down_tensor(gpart2, gmid2, glists, gcounts, a->base, a->size, down_off, dtype,
@@ -2045,7 +2114,7 @@ static void test_mxfp4_down_exact(arena_t *a) {
                     setenv(env[3], mode ? "1" : "0", 1) == 0, "select MXFP4 down oracle or prefetch");
                 require_ok(ds4_gpu_tensor_fill_f32(storage, sentinel, total) &&
                     ds4_gpu_begin_commands() &&
-                    ds4_gpu_qwen4_moe_down_tensor(out, gx, gsel, a->base, a->size,
+                    ds4_gpu_qwen4_moe_down_tensor(out, gx, gsel, NULL, a->base, a->size,
                         down, 39u, NE, T, slots, F, E, sh, st) && ds4_gpu_end_commands(),
                     "MXFP4 down guarded dispatch");
                 float *got = download(storage, total);
@@ -2400,11 +2469,11 @@ static void test_moe_grouped(arena_t *a, uint32_t down_type) {
     ds4_gpu_tensor *gmid[2] = { upload(NULL, (uint64_t)T * slots * F), upload(NULL, (uint64_t)T * slots * F) };
     ds4_gpu_tensor *gpart[2] = { upload(NULL, (uint64_t)T * slots * E), upload(NULL, (uint64_t)T * slots * E) };
     require_ok(gsel && glists && gcounts && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * 4), "grouped sel");
-    require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid[0], gx, gsel, a->base, a->size, gate_off, up_off, 12u, NE, T, slots, E, F,
+    require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid[0], gx, gsel, NULL, a->base, a->size, gate_off, up_off, 12u, NE, T, slots, E, F,
                                             0, 0, UINT32_MAX), "grouped: per-token mid");
-    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart[0], gmid[0], gsel, a->base, a->size, down_off, down_type, NE, T, slots, F, E,
+    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart[0], gmid[0], gsel, NULL, a->base, a->size, down_off, down_type, NE, T, slots, F, E,
                                              0, UINT32_MAX), "grouped: per-token down");
-    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, cap), "grouped: lists");
+    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, NULL, T, slots, NE, cap), "grouped: lists");
     require_ok(ds4_gpu_qwen4_moe_mid_grouped_tensor(gmid[1], gx, gsel, glists, gcounts, cap, a->base, a->size, gate_off,
                                                     up_off, 12u, NE, T, slots, E, F), "grouped: mid");
     require_ok(ds4_gpu_qwen4_moe_down_grouped_tensor(gpart[1], gmid[0], gsel, glists, gcounts, cap, a->base, a->size,
@@ -2707,7 +2776,7 @@ static void test_q4k_ordered_exact(arena_t *a, uint32_t T, uint32_t F, bool shar
             }
         }
         require_ok(ds4_gpu_tensor_fill_f32(gmid, sentinel, mid_n + guard), "ordered mid sentinel");
-        require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, a->base, a->size, gate_off, up_off, 12u,
+        require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, NULL, a->base, a->size, gate_off, up_off, 12u,
                                               NE, T, slots, E, F, sg_off, su_off, shared_type), "ordered mid dispatch");
         float *got_mid = download(gmid, mid_n + guard);
         for (uint64_t i = mid_n; i < mid_n + guard; i++) require_ok(got_mid[i] == sentinel, "ordered mid output guard");
@@ -2723,7 +2792,7 @@ static void test_q4k_ordered_exact(arena_t *a, uint32_t T, uint32_t F, bool shar
             free(got_mid);
         }
         if (downstream) {
-            require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, 8u,
+            require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, NULL, a->base, a->size, down_off, 8u,
                                                    NE, T, slots, F, D, sd_off, shared_type), "ordered mid downstream");
             require_ok(ds4_gpu_qwen4_moe_reduce_tensor(gout, gpart, gw, gsg, NULL, NULL, NULL,
                                                      T, slots, n_out, D, 0), "ordered mid reduce");
@@ -2781,7 +2850,7 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
     ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc(NE * sizeof(int32_t));
     require_ok(gsel && glists && gcounts && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * sizeof(int32_t)),
                "Q2 tile routing setup");
-    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, list_cap), "Q2 tile frozen lists");
+    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, NULL, T, slots, NE, list_cap), "Q2 tile frozen lists");
     double *mid_exact = malloc(mid_n * sizeof(double)), *part_exact = malloc(part_n * sizeof(double));
     require_ok(mid_exact && part_exact, "Q2 tile exact reference allocation");
     for (uint32_t t = 0; t < T; t++) {
@@ -2903,7 +2972,7 @@ static void test_moe_mm_tiles_exact(arena_t *a, uint32_t down_type) {
     ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc(NE * sizeof(int32_t));
     require_ok(gsel && glists && gcounts && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * sizeof(int32_t)),
                "MoE tile caps routing setup");
-    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, list_cap), "MoE tile caps frozen lists");
+    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, NULL, T, slots, NE, list_cap), "MoE tile caps frozen lists");
     int32_t counts[4];
     require_ok(ds4_gpu_tensor_read(gcounts, 0, counts, sizeof(counts)), "MoE tile caps counts read");
     require_ok(counts[0] == (int32_t)T && counts[1] == (int32_t)((T + 1u) / 2u) && counts[2] == (int32_t)(T / 2u) && counts[3] == 0,
@@ -3650,10 +3719,10 @@ static int m1_reuse_dispatch(const m1_reuse_case *c) {
     arena_t *a = c->arena;
     if (c->hc) return ds4_gpu_qwen4_hc_gate_mix_tensor(c->out, c->x, c->low,
         a->base, a->size, c->up, 1u, c->T, c->E, 4u, c->F);
-    if (c->down) return ds4_gpu_qwen4_moe_down_tensor(c->out, c->x, c->selected,
+    if (c->down) return ds4_gpu_qwen4_moe_down_tensor(c->out, c->x, c->selected, NULL,
         a->base, a->size, c->down_weights, 10u, c->NE, c->T, c->slots,
         c->F, c->E, c->shared_down, c->shared_type);
-    return ds4_gpu_qwen4_moe_mid_tensor(c->out, c->x, c->selected,
+    return ds4_gpu_qwen4_moe_mid_tensor(c->out, c->x, c->selected, NULL,
         a->base, a->size, c->gate, c->up, 16u, c->NE, c->T, c->slots,
         c->E, c->F, c->shared_gate, c->shared_up, c->shared_type);
 }
@@ -3935,40 +4004,40 @@ static int bench_gdn_unfused(void *ud) {
 }
 static int bench_moe_mid(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_moe_mid_tensor(c->t[1], c->t[0], c->t[16], c->a->base, c->a->size, c->off[8], c->off[9], 8u, 16, 1, 10, 2560, 640, c->off[8], c->off[9], 8u);
+    return ds4_gpu_qwen4_moe_mid_tensor(c->t[1], c->t[0], c->t[16], NULL, c->a->base, c->a->size, c->off[8], c->off[9], 8u, 16, 1, 10, 2560, 640, c->off[8], c->off[9], 8u);
 }
 static int bench_moe_mid_q4k(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_moe_mid_tensor(c->t[1], c->t[0], c->t[16], c->a->base, c->a->size,
+    return ds4_gpu_qwen4_moe_mid_tensor(c->t[1], c->t[0], c->t[16], NULL, c->a->base, c->a->size,
                                        c->off[12], c->off[13], 12u, 16, c->n[0], 10, 2560, 640,
                                        c->off[8], c->off[9], 8u);
 }
 static int bench_moe_down(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_moe_down_tensor(c->t[17], c->t[1], c->t[16], c->a->base, c->a->size, c->off[10], 8u, 16, 1, 10, 640, 2560, c->off[10], 8u);
+    return ds4_gpu_qwen4_moe_down_tensor(c->t[17], c->t[1], c->t[16], NULL, c->a->base, c->a->size, c->off[10], 8u, 16, 1, 10, 640, 2560, c->off[10], 8u);
 }
 static int bench_moe_down_mxfp4(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_moe_down_tensor(c->t[17], c->t[1], c->t[16], c->a->base, c->a->size,
+    return ds4_gpu_qwen4_moe_down_tensor(c->t[17], c->t[1], c->t[16], NULL, c->a->base, c->a->size,
         c->off[14], 39u, 16, c->n[0], 10, 640, 2560, c->off[10], 8u);
 }
 static int bench_router_gemv(void *ud) { bench_ctx *c = ud; return ds4_gpu_matmul_f32_tensor(c->t[17], c->a->base, c->a->size, c->off[11], 2560, 512, c->t[0], 1); }
 static int bench_router_topk(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[18], c->t[17], c->t[0], c->a->base, c->a->size, c->off[2], 0u, 2560, c->t[18], 1, 512, 10);
+    return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[18], c->t[17], c->t[0], c->a->base, c->a->size, c->off[2], 0u, 2560, c->t[18], 1, 512, 10, &moe_off_cfg, NULL, 0);
 }
 static int bench_router_topk_nogate(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[18], c->t[17], NULL, NULL, 0, 0, 0u, 0, NULL, 1, 512, 10);
+    return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[18], c->t[17], NULL, NULL, 0, 0, 0u, 0, NULL, 1, 512, 10, &moe_off_cfg, NULL, 0);
 }
 static int bench_router_topk_k1(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[18], c->t[17], NULL, NULL, 0, 0, 0u, 0, NULL, 1, 512, 1);
+    return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[18], c->t[17], NULL, NULL, 0, 0, 0u, 0, NULL, 1, 512, 1, &moe_off_cfg, NULL, 0);
 }
 /* prefill-sized (T=256) variants */
 static int bench_p_router_f32(void *ud) { bench_ctx *c = ud; return ds4_gpu_matmul_f32_tensor(c->t[19], c->a->base, c->a->size, c->off[11], 2560, 512, c->t[18], 256); }
 static int bench_p_router_mm(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_dense_mm_tensor(c->t[19], c->t[18], c->a->base, c->a->size, c->off[11], 0u, 256, 2560, 512); }
-static int bench_p_topk(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[1], c->t[19], c->t[18], c->a->base, c->a->size, c->off[2], 0u, 2560, c->t[17], 256, 512, 10); }
+static int bench_p_topk(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_router_topk_tensor(c->t[16], c->t[1], c->t[19], c->t[18], c->a->base, c->a->size, c->off[2], 0u, 2560, c->t[17], 256, 512, 10, &moe_off_cfg, NULL, 0); }
 static int bench_p_hc_norm(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_hc_norm_tensor(c->t[1], c->t[3], c->t[19], c->a->base, c->a->size, c->off[2], c->off[4], 1u, 256, 2560, 4, 4, 1e-6f); }
 static int bench_p_hc_down_f16(void *ud) { bench_ctx *c = ud; return ds4_gpu_matmul_f16_tensor(c->t[17], c->a->base, c->a->size, c->off[3], 10240, 320, c->t[1], 256); }
 static int bench_p_hc_down_mm(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_dense_mm_tensor(c->t[17], c->t[1], c->a->base, c->a->size, c->off[3], 1u, 256, 10240, 320); }
@@ -3993,7 +4062,7 @@ static int bench_p_attn_sparse(void *ud) {
 static int bench_p_gdn_r4(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_gdn_scan_tensor(c->t[15], c->t[1], c->t[11], c->t[13], c->t[14], 1024, 16, 48, 128, NULL, 0u, NULL, 0u); }
 static int bench_p_moe_mm(void *ud) {
     bench_ctx *c = ud;
-    return ds4_gpu_qwen4_moe_build_lists_tensor(c->t[20], c->t[21], c->t[16], 256, 10, 16, 256) &&
+    return ds4_gpu_qwen4_moe_build_lists_tensor(c->t[20], c->t[21], c->t[16], NULL, 256, 10, 16, 256) &&
            ds4_gpu_qwen4_moe_mm_mid_tensor(c->t[22], c->t[18], c->t[20], c->t[21], c->a->base, c->a->size, c->off[8], c->off[9], 8u, 16, 256, 10, 10, 2560, 640, 256) &&
            ds4_gpu_qwen4_moe_mm_down_tensor(c->t[23], c->t[22], c->t[20], c->t[21], c->a->base, c->a->size, c->off[10], 8u, 16, 256, 10, 10, 640, 2560, 256);
 }
@@ -4021,7 +4090,7 @@ static int bench_p_moe_mm_q4k_case(bench_ctx *c, uint32_t NE, uint32_t seed0, ds
         st[5] = upload(NULL, (uint64_t)T * slots * E);
         require_ok(st[1] && st[2] && st[3] && st[4] && st[5], "moe q4k bench buffers");
     }
-    return ds4_gpu_qwen4_moe_build_lists_tensor(st[1], st[2], st[0], T, slots, NE, cap) &&
+    return ds4_gpu_qwen4_moe_build_lists_tensor(st[1], st[2], st[0], NULL, T, slots, NE, cap) &&
            ds4_gpu_qwen4_moe_mm_mid_tensor(st[4], st[3], st[1], st[2], c->a->base, c->a->size, offs[0], offs[1], 12u, NE, T, slots, slots, E, F, cap) &&
            ds4_gpu_qwen4_moe_mm_down_tensor(st[5], st[4], st[1], st[2], c->a->base, c->a->size, offs[2], 39u, NE, T, slots, slots, F, E, cap);
 }
@@ -4048,7 +4117,7 @@ static int bench_p_moe_mm_iq2_case(bench_ctx *c, uint32_t NE, uint32_t seed0, ds
         st[5] = upload(NULL, (uint64_t)T * slots * E);
         require_ok(st[1] && st[2] && st[3] && st[4] && st[5], "moe iq2 bench buffers");
     }
-    return ds4_gpu_qwen4_moe_build_lists_tensor(st[1], st[2], st[0], T, slots, NE, cap) &&
+    return ds4_gpu_qwen4_moe_build_lists_tensor(st[1], st[2], st[0], NULL, T, slots, NE, cap) &&
            ds4_gpu_qwen4_moe_mm_mid_tensor(st[4], st[3], st[1], st[2], c->a->base, c->a->size, offs[0], offs[1], 16u, NE, T, slots, slots, E, F, cap) &&
            ds4_gpu_qwen4_moe_mm_down_tensor(st[5], st[4], st[1], st[2], c->a->base, c->a->size, offs[2], 10u, NE, T, slots, slots, F, E, cap);
 }
@@ -4339,7 +4408,7 @@ static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32
     const float sentinel = -1234.5f;
     require_ok(ds4_gpu_tensor_fill_f32(gm,sentinel,nm+guard) &&
                ds4_gpu_tensor_fill_f32(gp,sentinel,np+guard),"half tile sentinels");
-    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(gl,gc,gs,T,NS,NE,cap),"half tile list build");
+    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(gl,gc,gs, NULL,T,NS,NE,cap),"half tile list build");
     int32_t counts[NE];
     require_ok(ds4_gpu_tensor_read(gc,0,counts,sizeof(counts)),"half tile counts read");
     require_ok(counts[0] == (int32_t)T && counts[1]+counts[2] == (int32_t)T && counts[3] == 0,
@@ -4773,6 +4842,15 @@ int main(void) {
     printf("router\n");
     test_router(&arena, 512, 10, 3);
     test_router(&arena, 32, 10, 5);
+    printf("router expansion\n");
+    /* The 35B profile: static threshold cut with expansion decay. */
+    test_router_expansion(&arena, 256, 8, 20, 0.8f, 0u, 0.0f, 0.0f);
+    /* Fixed expansion without a cut, and a decay-free variant. */
+    test_router_expansion(&arena, 256, 8, 20, 0.0f, 0u, 0.0f, 0.0f);
+    test_router_expansion(&arena, 256, 8, 12, 0.9f, 0u, 0.0f, 0.0f);
+    /* Liquid ladders: tail_rel and entropy. */
+    test_router_expansion(&arena, 256, 8, 20, 0.0f, DS4_MOE_LIQUID_TAIL_REL + 1, 0.8f, 0.7f);
+    test_router_expansion(&arena, 256, 8, 16, 0.0f, DS4_MOE_LIQUID_ENTROPY + 1, 0.9f, 0.85f);
     printf("attention\n");
     test_attention(&arena, 24, 2, 256, 64, 4, 128, 2, 21);
     test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30);

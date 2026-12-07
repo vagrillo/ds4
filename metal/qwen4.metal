@@ -1207,20 +1207,31 @@ struct ds4_metal_args_qwen4_router {
     uint32_t n_used;
     uint32_t gate_type;    /* shared-expert gate row type; in_dim 0 disables */
     uint32_t in_dim;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t k_native;     /* the model's native top-K (expansion decay start) */
+    float threshold;       /* keep while p >= threshold * p(rank n_used/2); 0 = fixed n_used */
+    float decay_end;       /* influence of the last extra rank: linear 0.99..D */
+    uint32_t no_decay;     /* extra ranks at full influence */
+    uint32_t liquid;       /* 0 off, 1 tail_rel, 2 tail, 3 entropy */
+    float liquid_t0;       /* first ladder check, at the native budget */
+    float liquid_tn;       /* checks at every budget above the native one */
+    uint32_t expansion;    /* 0 = stock routing, untouched selection math */
+    uint32_t acc_valid;    /* acc binds a real counter buffer */
 };
 
 #define QWEN4_ROUTER_MAX_EXPERT 512
-#define QWEN4_ROUTER_MAX_USED 16
+#define QWEN4_ROUTER_MAX_USED 32
 #define QWEN4_ROUTER_LANE_MAX 2      /* experts per lane: 512 / (8 simdgroups * 32) */
 
 /* softmax over the router logits, top-k by probability (lower index wins
  * ties), renormalized weights, plus the shared expert's gate logit (one row
  * dotted with x).  One 256-thread threadgroup per token; every lane keeps
  * its LANE_MAX logits in registers, each simdgroup ranks its own experts by
- * repeated simd argmax and simdgroup 0 merges the candidates. */
+ * repeated simd argmax and simdgroup 0 merges the candidates.
+ *
+ * With expansion on (ds4_moe_expansion.h), simdgroup 0 additionally applies
+ * the threshold cut or the liquid ladder, fades the ranks above the native
+ * top-K in (0.99..decay_end, before the renormalization), zeroes the dropped
+ * slots at slot 0's expert id, and counts the kept experts into acc. */
 kernel void kernel_qwen4_router_topk(
         constant ds4_metal_args_qwen4_router & args,
         device const float *logits,     /* [T][n_expert] */
@@ -1229,6 +1240,7 @@ kernel void kernel_qwen4_router_topk(
         device const float *x,          /* [T][in_dim] */
         device const char  *w_gate,     /* [in_dim] shared gate row */
         device float       *shared_gate,/* [T] */
+        device atomic_uint *acc,        /* one counter for this layer, when acc_valid */
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort3 ntg [[threads_per_threadgroup]],
@@ -1241,6 +1253,7 @@ kernel void kernel_qwen4_router_topk(
     const uint nsg = nth / 32;
     threadgroup float redf[32];
     threadgroup float redg[32];
+    threadgroup float g_entropy;
     threadgroup float cand_v[8 * QWEN4_ROUTER_MAX_USED];
     threadgroup int cand_i[8 * QWEN4_ROUTER_MAX_USED];
     device const float *lg = logits + (uint64_t)tok * NE;
@@ -1292,6 +1305,24 @@ kernel void kernel_qwen4_router_topk(
     for (uint g = 0; g < nsg; g++) sum += redf[g];
     const float inv = 1.0f / sum;
     for (uint k = 0; k < QWEN4_ROUTER_LANE_MAX; k++) if (mine[k] >= 0.0f) mine[k] *= inv;
+    /* Full-router entropy for the liquid ladder, from the clean probabilities
+     * before the ranking poisons them (values are per-expert, so every lane
+     * can fold its own share). */
+    if (args.expansion && args.liquid == 3u) {
+        float hpart = 0.0f;
+        for (uint k = 0; k < QWEN4_ROUTER_LANE_MAX; k++)
+            if (mine[k] > 0.0f) hpart -= mine[k] * log(mine[k]);
+        hpart = simd_sum(hpart);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg == 0) redf[sgitg] = hpart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float h = 0.0f;
+            for (uint g = 0; g < nsg; g++) h += redf[g];
+            g_entropy = h / log((float)NE);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     /* local ranking per simdgroup */
     for (uint r = 0; r < args.n_used; r++) {
@@ -1313,9 +1344,9 @@ kernel void kernel_qwen4_router_topk(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgitg == 0) {
         const uint n_cand = nsg * args.n_used;
-        float cv[4];
-        int ci[4];
-        for (uint j = 0; j < 4; j++) {
+        float cv[8];
+        int ci[8];
+        for (uint j = 0; j < 8; j++) {
             const uint c = tiisg + 32 * j;
             cv[j] = c < n_cand ? cand_v[c] : -1.0f;
             ci[j] = c < n_cand ? cand_i[c] : 0x7fffffff;
@@ -1324,7 +1355,7 @@ kernel void kernel_qwen4_router_topk(
         for (uint r = 0; r < args.n_used; r++) {
             float bv = -1.0f;
             int bi = 0x7fffffff;
-            for (uint j = 0; j < 4; j++) {
+            for (uint j = 0; j < 8; j++) {
                 if (cv[j] > bv || (cv[j] == bv && ci[j] < bi)) { bv = cv[j]; bi = ci[j]; }
             }
             for (uint off = 16; off > 0; off >>= 1) {
@@ -1332,12 +1363,63 @@ kernel void kernel_qwen4_router_topk(
                 const int oi = simd_shuffle_xor(bi, off);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
-            for (uint j = 0; j < 4; j++) if (ci[j] == bi) cv[j] = -1.0f;
+            for (uint j = 0; j < 8; j++) if (ci[j] == bi) cv[j] = -1.0f;
             if (tiisg == 0) {
                 selected[(uint64_t)tok * args.n_used + r] = bi;
                 weights[(uint64_t)tok * args.n_used + r] = bv;
             }
             wsum += bv;
+        }
+        /* Expansion cut on the rank-ordered weights; skipped entirely for
+         * stock routing so the path above stays bit-identical. */
+        if (args.expansion && tiisg == 0) {
+            const device float *w = weights + (uint64_t)tok * args.n_used;
+            device int32_t *sel = selected + (uint64_t)tok * args.n_used;
+            uint c = args.n_used;
+            if (args.liquid) {
+                /* Ladder: start at the native budget, add one rank while the
+                 * indecision index of the current budget stays above its
+                 * threshold (t0 judges the first check, tn the later ones). */
+                float kept = 0.0f;
+                for (uint j = 0; j < args.k_native; j++) kept += w[j];
+                c = args.k_native;
+                for (;;) {
+                    float idx;
+                    if (args.liquid == 2u) idx = 1.0f - kept;
+                    else if (args.liquid == 3u) idx = g_entropy;
+                    else {
+                        idx = w[c - 1] > 0.0f ? (1.0f - kept) / w[c - 1] : 1.0f;
+                        if (idx > 1.0f) idx = 1.0f;
+                    }
+                    if (idx <= (c == args.k_native ? args.liquid_t0 : args.liquid_tn) || c >= args.n_used) break;
+                    kept += w[c];
+                    c++;
+                }
+            } else if (args.threshold > 0.0f) {
+                /* Keep while the probability stays above threshold x p(rank
+                 * n_used/2); the top n_used/4 ranks are the floor. */
+                const float p_ref = w[args.n_used / 2 - 1];
+                c = args.n_used / 4 ? args.n_used / 4 : 1u;
+                while (c < args.n_used && w[c] >= args.threshold * p_ref) c++;
+            }
+            /* Extra ranks fade in: linear influence 0.99..decay_end across
+             * the full slot count, applied to the raw probability before the
+             * renormalization so the trained top-K keep the output scale. */
+            if (args.n_used > args.k_native && args.k_native && !args.no_decay)
+                for (uint j = args.k_native; j < c; j++) {
+                    const float f = args.n_used - args.k_native > 1
+                        ? (float)(j - args.k_native) / (float)(args.n_used - args.k_native - 1) : 0.5f;
+                    w[j] *= 0.99f + (args.decay_end - 0.99f) * f;
+                }
+            /* Dropped slots mirror slot 0's expert at weight 0: downstream
+             * kernels always read valid data. */
+            for (uint j = c; j < args.n_used; j++) {
+                w[j] = 0.0f;
+                sel[j] = sel[0];
+            }
+            if (args.acc_valid) atomic_fetch_add_explicit(acc, c, memory_order_relaxed);
+            wsum = 0.0f;
+            for (uint j = 0; j < args.n_used; j++) wsum += w[j];
         }
         if (tiisg < args.n_used) weights[(uint64_t)tok * args.n_used + tiisg] /= wsum;
     }
@@ -4146,6 +4228,7 @@ constant uint qwen4_moe_tail_base [[function_constant(905)]];
 kernel void kernel_qwen4_moe_build_lists(
         constant ds4_metal_args_qwen4_moe_mm & args,
         device const int32_t *selected,   /* [T][n_slots] */
+        device const float  *sel_w,       /* [T][n_slots] router weights, may bind selected when unused */
         device int32_t       *lists,      /* [n_expert][list_cap]: t*n_slots + slot */
         device int32_t       *counts,     /* [n_expert] */
         ushort tid [[thread_index_in_threadgroup]],
@@ -4156,6 +4239,9 @@ kernel void kernel_qwen4_moe_build_lists(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint n_pairs = args.n_tokens * args.n_slots;
     for (uint p = tid; p < n_pairs; p += nth) {
+        /* Slots the router cut carry weight 0: they never enter the tiled
+         * GEMMs' per-expert token lists. */
+        if (sel_w[p] == 0.0f) continue;
         const uint e = (uint)selected[p];
         if (e >= args.n_expert) continue;
         const int slot = atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);

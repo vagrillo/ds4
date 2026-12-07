@@ -52163,12 +52163,21 @@ int ds4_gpu_qwen4_router_topk_tensor(
         ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
         const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint64_t gate_offset,
         uint32_t gate_type, uint32_t in_dim, ds4_gpu_tensor *shared_gate,
-        uint32_t n_tokens, uint32_t n_expert, uint32_t n_used) {
+        uint32_t n_tokens, uint32_t n_expert, uint32_t n_used,
+        const ds4_moe_route_cfg *cfg, ds4_gpu_tensor *acc, uint32_t acc_index) {
     const uint32_t gate_bytes = in_dim ? qwen4_expert_row_bytes(gate_type, in_dim) : 0u;
-    struct { uint32_t n_tokens, n_expert, n_used, gate_type, in_dim, pad0, pad1, pad2; } args =
-        { n_tokens, n_expert, n_used, gate_type, in_dim, 0, 0, 0 };
-    qwen4_bind b[6];
-    if (n_tokens == 0 || n_expert == 0 || n_expert > 512 || n_used == 0 || n_used > n_expert || n_used > 16 ||
+    /* Field order mirrors ds4_metal_args_qwen4_router in metal/qwen4.metal. */
+    struct { uint32_t n_tokens, n_expert, n_used, gate_type, in_dim, k_native;
+             float threshold, decay_end; uint32_t no_decay, liquid;
+             float liquid_t0, liquid_tn; uint32_t expansion, acc_valid; } args = {
+        n_tokens, n_expert, n_used, gate_type, in_dim, cfg ? cfg->k_native : 0u,
+        cfg ? cfg->threshold : 0.0f, cfg ? cfg->decay_end : 0.0f,
+        cfg ? cfg->no_decay : 0u, cfg ? cfg->liquid : 0u,
+        cfg ? cfg->liquid_t0 : 0.0f, cfg ? cfg->liquid_tn : 0.0f,
+        cfg && (cfg->threshold > 0.0f || cfg->liquid || n_used > cfg->k_native) ? 1u : 0u,
+        acc != NULL };
+    qwen4_bind b[7];
+    if (n_tokens == 0 || n_expert == 0 || n_expert > 512 || n_used == 0 || n_used > n_expert || n_used > 32 ||
         (in_dim && gate_bytes == 0) ||
         !qwen4_bind_tensor(&b[0], logits, (uint64_t)n_tokens * n_expert * sizeof(float), "router logits") ||
         !qwen4_bind_tensor(&b[1], selected, (uint64_t)n_tokens * n_used * sizeof(int32_t), "router selected") ||
@@ -52186,8 +52195,40 @@ int ds4_gpu_qwen4_router_topk_tensor(
         b[4] = b[0];
         b[5] = b[2];
     }
-    return qwen4_dispatch(QWEN4_K_ROUTER, &args, sizeof(args), b, 6,
+    /* The layer's stats counter; a stock pass binds a dummy (acc_valid 0). */
+    if (acc) {
+        const uint64_t bytes = (uint64_t)(acc_index + 1) * sizeof(uint32_t);
+        if (!qwen4_bind_tensor(&b[6], acc, bytes, "router stats")) return 0;
+        b[6].off += (NSUInteger)acc_index * sizeof(uint32_t);
+    } else {
+        b[6] = b[2];
+    }
+    return qwen4_dispatch(QWEN4_K_ROUTER, &args, sizeof(args), b, 7,
                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+ds4_gpu_tensor *ds4_gpu_qwen4_moe_stats_alloc(uint32_t n) {
+    if (!n) return NULL;
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc((uint64_t)n * sizeof(uint32_t));
+    if (!t) return NULL;
+    const id<MTLBuffer> buf = ds4_gpu_tensor_buffer(t);
+    if (!buf) {
+        ds4_gpu_tensor_free(t);
+        return NULL;
+    }
+    memset(buf.contents, 0, (uint64_t)n * sizeof(uint32_t));
+    return t;
+}
+
+int ds4_gpu_qwen4_moe_stats_read(ds4_gpu_tensor *acc, uint32_t *host, uint32_t n) {
+    if (!acc || !host || !n || !ds4_gpu_tensor_buffer(acc)) return 0;
+    /* The counters land when the batched commands do; drain before reading. */
+    (void)ds4_gpu_wait_pending_command_buffers("moe stats");
+    uint32_t *base = (uint32_t *)ds4_gpu_tensor_buffer(acc).contents +
+                     ds4_gpu_tensor_offset(acc) / sizeof(uint32_t);
+    memcpy(host, base, (uint64_t)n * sizeof(uint32_t));
+    memset(base, 0, (uint64_t)n * sizeof(uint32_t));
+    return 1;
 }
 
 static float g_qwen4_rope_freq[32];
@@ -53006,16 +53047,19 @@ int ds4_gpu_qwen4_moe_reduce_tensor(
 
 int ds4_gpu_qwen4_moe_build_lists_tensor(
         ds4_gpu_tensor *lists, ds4_gpu_tensor *counts, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
         uint32_t n_tokens, uint32_t n_slots, uint32_t n_expert, uint32_t list_cap) {
     qwen4_moe_mm_args args = { n_tokens, n_slots, 0, 0, 0, 0, 0, list_cap, 0, n_expert, 0, 0, 0, 0, {0} };
-    qwen4_bind b[3];
+    qwen4_bind b[4];
     if (n_tokens == 0 || n_slots == 0 || n_expert == 0 || n_expert > 512 || list_cap == 0 ||
         !qwen4_bind_tensor(&b[0], selected, (uint64_t)n_tokens * n_slots * sizeof(int32_t), "moe selected") ||
+        (weights && !qwen4_bind_tensor(&b[3], weights, (uint64_t)n_tokens * n_slots * sizeof(float), "moe router weights")) ||
         !qwen4_bind_tensor(&b[1], lists, (uint64_t)n_expert * list_cap * sizeof(int32_t), "moe lists") ||
         !qwen4_bind_tensor(&b[2], counts, (uint64_t)n_expert * sizeof(int32_t), "moe counts")) {
         return 0;
     }
-    return qwen4_dispatch(QWEN4_K_MOE_BUILD_LISTS, &args, sizeof(args), b, 3,
+    if (!weights) b[3] = b[0];   /* int32 tensor as a never-zero float stand-in */
+    return qwen4_dispatch(QWEN4_K_MOE_BUILD_LISTS, &args, sizeof(args), b, 4,
                           MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1), 0);
 }
 

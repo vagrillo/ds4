@@ -2126,6 +2126,55 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--expert-profile")) {
             c.engine.expert_profile_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--moe-experts")) {
+            int v = parse_int(need_arg(&i, argc, argv, arg), arg);
+            if (v != 0 && v < 2) {
+                fprintf(stderr, "ds4: --moe-experts must be 0 (native routing) or >= 2\n");
+                exit(2);
+            }
+            c.engine.moe.experts = (uint32_t)v;
+        } else if (!strcmp(arg, "--moe-expert-threshold")) {
+            c.engine.moe.expert_threshold =
+                parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 10.0f);
+        } else if (!strcmp(arg, "--moe-expert-decay-end")) {
+            c.engine.moe.expert_decay_end =
+                parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 0.99f);
+        } else if (!strcmp(arg, "--moe-expert-layer-start")) {
+            c.engine.moe.layer_start = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-layer-end")) {
+            c.engine.moe.layer_end = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-attn-filter")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "all")) c.engine.moe.attn_filter = DS4_MOE_ATTN_ALL;
+            else if (!strcmp(v, "full")) c.engine.moe.attn_filter = DS4_MOE_ATTN_FULL;
+            else if (!strcmp(v, "linear")) c.engine.moe.attn_filter = DS4_MOE_ATTN_LINEAR;
+            else {
+                fprintf(stderr, "ds4: --moe-expert-attn-filter wants all, full or linear\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--moe-no-expert-decay")) {
+            c.engine.moe.no_expert_decay = true;
+        } else if (!strcmp(arg, "--moe-expert-no-prefill")) {
+            c.engine.moe.no_prefill = true;
+        } else if (!strcmp(arg, "--moe-liquid")) {
+            c.engine.moe.liquid = true;
+        } else if (!strcmp(arg, "--moe-liquid-rules")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (strlen(v) >= sizeof(c.engine.moe.liquid_rules)) {
+                fprintf(stderr, "ds4: --moe-liquid-rules is too long (max %zu chars)\n",
+                        sizeof(c.engine.moe.liquid_rules) - 1);
+                exit(2);
+            }
+            snprintf(c.engine.moe.liquid_rules, sizeof(c.engine.moe.liquid_rules), "%s", v);
+        } else if (!strcmp(arg, "--moe-liquid-index")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "tail_rel")) c.engine.moe.liquid_index = DS4_MOE_LIQUID_TAIL_REL;
+            else if (!strcmp(v, "tail")) c.engine.moe.liquid_index = DS4_MOE_LIQUID_TAIL;
+            else if (!strcmp(v, "entropy")) c.engine.moe.liquid_index = DS4_MOE_LIQUID_ENTROPY;
+            else {
+                fprintf(stderr, "ds4: --moe-liquid-index wants tail_rel, tail or entropy\n");
+                exit(2);
+            }
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
             c.engine.directional_steering_ffn = parse_float_range(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
             directional_steering_scale_set = true;

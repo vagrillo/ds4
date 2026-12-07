@@ -154,3 +154,59 @@ For one ordinary token, the active trunk and output projections account for appr
 The estimates divide bandwidth by the modeled traffic. The sequential read measurements are medians of 12 GPU-timed passes. Access patterns matter. For example, Metal timestamps put the BF16 vocabulary projection at about 1.72 ms, equivalent to roughly 590 GB/s. A short-context Spark trace on the starting build measured 27.38 ms of GPU kernels in a 30.82 ms decode interval. CUDA graph replay now groups each eligible recurrent layer into a single launch. [Apple specifications](https://www.apple.com/macbook-pro/liquid-retina-xdr-display/specs/) · [NVIDIA specifications](https://docs.nvidia.com/dgx/dgx-spark/hardware.html) · [AMD specifications](https://developer.amd.com/playbooks/user-guide/)
 
 Prefill reuses one weight read for many prompt tokens. The trunk projections account for roughly 5.63 billion useful floating-point operations per prompt token before attention score calculation and the recurrent update. A single BF16-weight, FP32-activation projection with 2,048 input channels, 8,192 output channels and 2,048 tokens sustained about 13 TFLOP/s on Metal, 31 on Spark and 7.6 on Gorgon. The full model also runs smaller projections, routes tokens to different experts, reads n-gram rows and updates sequence state. The dense measurement provides a comparison for one part of prefill.
+
+## Routed-expert expansion
+
+The MoE layers keep their native top-8 routing unless the expansion is on.
+With it, a layer runs with up to N slots and decides per token how many to
+use, straight from the router probabilities. No weights change and with the
+options off the routing is bit-identical to stock.
+
+- `--moe-experts N` raises the slot count (0 = native 8; N at least 2, at
+  most 32).
+- `--moe-expert-threshold F` keeps experts while their probability stays
+  above F x p(rank N/2), floored at N/4 and capped at N; 0 keeps exactly N.
+  The count adapts per token: dense tokens route wider, peaked ones tighter.
+- Ranks above the native 8 enter with a linearly decaying influence,
+  0.99 for the first extra rank down to `--moe-expert-decay-end F`
+  (default 0.50) for the last, applied before the kept weights renormalize;
+  `--moe-no-expert-decay` gives them full influence.
+- `--moe-expert-layer-start/end` scope the expansion to an inclusive decoder
+  layer range, and `--moe-expert-attn-filter full` restricts it to the
+  softmax-attention layers (the trunk repeats three GDN layers and one full
+  attention layer). `--moe-expert-no-prefill` pauses the expansion on
+  prompt-sized batches.
+- `--moe-liquid` with `--moe-liquid-rules "start-end:t0:tn:topE,..."` grows
+  the budget one rank at a time while a router-indecision index stays above
+  its threshold (`--moe-liquid-index tail_rel|tail|entropy`, default
+  tail_rel). t0 judges the first check at the native budget, tn every later
+  one.
+
+Cut slots carry weight 0 and mirror slot 0's expert, so the expert kernels
+skip them by a zero-weight test: the threshold cut also saves compute, not
+only accuracy. The engine prints per-layer experts/token averages every 128
+generated tokens (`DS4_MOE_EXPERT_STATS_EVERY`, 0 disables), which is the
+health signal for any expansion run.
+
+The rule is shared between the router kernels and the host
+(`ds4_moe_select_experts`); the golden cases live in `tests/test_moe_expansion`
+(`make test-moe`) and the kernel-vs-reference checks in
+`tests/test_qwen4_kernels.c`. Expansion requires resident weights on one
+GPU (no SSD streaming, no tensor parallelism).
+
+A tested starting point on Qwen4-35B-A3B, applied to the ten full-attention
+layers from layer 3 to 39:
+
+```sh
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+    --moe-experts 20 --moe-expert-threshold 0.8 \
+    --moe-expert-layer-start 3 --moe-expert-layer-end 39 \
+    --moe-expert-attn-filter full --moe-expert-no-prefill
+```
+
+Measure per model before trusting it: on the related Qwen3.6-35B-A3B the
+same rule gained points on knowledge-heavy suites (MMLU 96.9 vs 93.8 at
+~15.5 experts/token, decode -19%), but lost two points on a different 35B
+MoE finetune, so treat deltas outside a paired benchmark as anecdote. The
+Qwen4-35B numbers above are the profile to reproduce, not a measured
+result.

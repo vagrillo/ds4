@@ -141,6 +141,40 @@ typedef struct {
     int debug_hash;             /* cross-check hidden state every N tokens */
 } ds4_tp_options;
 
+/* Which layers the routed-expert expansion applies to.  Qwen4 alternates
+ * three linear-attention (GDN) layers with one full-attention layer. */
+typedef enum {
+    DS4_MOE_ATTN_ALL = 0,
+    DS4_MOE_ATTN_FULL,     /* only layers whose attention is full/softmax */
+    DS4_MOE_ATTN_LINEAR    /* only the GDN layers */
+} ds4_moe_attn_filter;
+
+/* Router-indecision index driving the liquid ladder.  All live in [0,1]:
+ * 0 = the selected experts are clearly the best ones, higher = indecision. */
+typedef enum {
+    DS4_MOE_LIQUID_TAIL_REL = 0,  /* clip(mass beyond rank n / p(rank n), 0, 1) (default) */
+    DS4_MOE_LIQUID_TAIL,          /* mass beyond rank n */
+    DS4_MOE_LIQUID_ENTROPY        /* H(full router) / ln(n_expert), cut-independent */
+} ds4_moe_liquid_index;
+
+/* Routed-expert budget expansion (Qwen4 MoE families): raise the per-token
+ * routed-expert count above the model's native top-K at inference time.  No
+ * weight or model-file changes; with every field disabled the routing is
+ * bit-identical to stock.  See ds4_moe_expansion.h for the selection rule. */
+typedef struct {
+    uint32_t experts;        /* max routed experts per token (0 = native top-K) */
+    float expert_threshold;  /* keep while p >= threshold * p(rank experts/2); 0 = fixed experts */
+    float expert_decay_end;  /* influence of the last extra rank: linear 0.99..D, D default 0.50 */
+    uint32_t layer_start;    /* inclusive decoder-layer range the expansion applies to */
+    uint32_t layer_end;
+    int attn_filter;         /* ds4_moe_attn_filter */
+    int liquid_index;        /* ds4_moe_liquid_index */
+    bool no_expert_decay;
+    bool no_prefill;         /* pause the expansion on prompt-sized batches */
+    bool liquid;             /* perplexity ladder decides the kept count per token */
+    char liquid_rules[128];  /* bands "start-end:t0:tn:topE,...", empty = experts/threshold everywhere */
+} ds4_moe_options;
+
 typedef struct {
     const char *model_path;
     const char *mtp_path;
@@ -157,6 +191,7 @@ typedef struct {
     float directional_steering_attn;
     float directional_steering_ffn;
     int power_percent;
+    ds4_moe_options moe;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
     uint32_t ssd_streaming_full_layers;

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "ds4_qwen4_vision.h"
 #include "ds4_gpu_copy.h"
+#include "ds4_moe_expansion.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -3705,12 +3706,17 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
         ds4_gpu_tensor *const *outs, const void *model_map, uint64_t model_size,
         const uint64_t *offsets, const uint32_t *types, const uint32_t *out_rows);
 /* softmax top-k router; with in_dim != 0 also the shared expert gate logit
- * (one row of gate_type at gate_offset dotted with x) into shared_gate [T] */
+ * (one row of gate_type at gate_offset dotted with x) into shared_gate [T].
+ * cfg carries the routed-expert expansion plan (ds4_moe_expansion.h): a plan
+ * with n_used slots, a threshold cut, a liquid ladder and the expansion
+ * decay; acc, when not NULL, is one atomic counter that collects the kept
+ * expert count of every token for the experts/token stats. */
 int ds4_gpu_qwen4_router_topk_tensor(
         ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, const ds4_gpu_tensor *logits,
         const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint64_t gate_offset,
         uint32_t gate_type, uint32_t in_dim, ds4_gpu_tensor *shared_gate,
-        uint32_t n_tokens, uint32_t n_expert, uint32_t n_used);
+        uint32_t n_tokens, uint32_t n_expert, uint32_t n_used,
+        const ds4_moe_route_cfg *cfg, ds4_gpu_tensor *acc, uint32_t acc_index);
 /* Rotary table for the Qwen3.8 kernels: n_pairs inverse frequencies and the
  * cos/sin magnitude scale (YaRN); NULL restores plain rope from the base. */
 void ds4_gpu_qwen4_set_rope(const float *freq, uint32_t n_pairs, float mscale);
@@ -3808,10 +3814,16 @@ int ds4_gpu_qwen4_moe_reduce_tensor(
         const ds4_gpu_tensor *shared_gate, const ds4_gpu_tensor *shared, ds4_gpu_tensor *R, const ds4_gpu_tensor *inj,
         uint32_t n_tokens, uint32_t n_slots, uint32_t part_stride, uint32_t dim, uint32_t n_hc);
 /* prefill experts: per-expert token lists, then expert-grouped tiled GEMMs
- * (q8_0/mxfp4/q4_K/q2_K/iq2_xxs) */
+ * (q8_0/mxfp4/q4_K/q2_K/iq2_xxs).  weights, when not NULL, skips slots the
+ * router cut (weight 0) so dropped experts never enter the tiled GEMMs. */
 int ds4_gpu_qwen4_moe_build_lists_tensor(
         ds4_gpu_tensor *lists, ds4_gpu_tensor *counts, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
         uint32_t n_tokens, uint32_t n_slots, uint32_t n_expert, uint32_t list_cap);
+/* Routed-expert expansion stats: alloc a zeroed per-layer counter buffer,
+ * then read a window (device -> host) and clear it for the next one. */
+ds4_gpu_tensor *ds4_gpu_qwen4_moe_stats_alloc(uint32_t n_counters);
+int ds4_gpu_qwen4_moe_stats_read(ds4_gpu_tensor *acc, uint32_t *host, uint32_t n_counters);
 int ds4_gpu_qwen4_moe_mm_mid_tensor(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
         const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
