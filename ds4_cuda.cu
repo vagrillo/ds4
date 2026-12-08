@@ -4227,13 +4227,28 @@ static int cuda_register_model_map(const void *model_map, uint64_t model_size,
                 "ds4: CUDA (no-copy) host registration skipped: %s\n",
                 cudaGetErrorString(err));
         (void)cudaGetLastError();
-        /* Unified-memory platforms (GB10/DGX Spark): host IS device. */
+        /* Unified-memory platforms (GB10/DGX Spark): cudaHostRegister is
+         * unsupported AND the host pointer can't be dereferenced by kernels
+         * (NVLink-C2C uses separate address spaces). Copy to device memory. */
         if (err == cudaErrorNotSupported) {
-            g_model_device_base = (const char *)model_map;
-            g_model_registered = 1;
-            fprintf(stderr,
-                    "ds4: CUDA (no-copy) unified memory: using host pointer as device base (%.2f GiB)\n",
-                    (double)model_size / 1073741824.0);
+            const char *copy_env = getenv("DS4_CUDA_COPY_MODEL");
+            void *dev = NULL;
+            if (cudaMalloc(&dev, (size_t)model_size) == cudaSuccess) {
+                fprintf(stderr,
+                        "ds4: CUDA (no-copy) copying %.2f GiB model to device memory\n",
+                        (double)model_size / 1073741824.0);
+                if (cudaMemcpy(dev, model_map, (size_t)model_size,
+                               cudaMemcpyHostToDevice) == cudaSuccess) {
+                    g_model_device_base = (const char *)dev;
+                    g_model_device_owned = 1;
+                    fprintf(stderr, "ds4: CUDA (no-copy) model copy complete\n");
+                    return 1;
+                }
+                (void)cudaFree(dev);
+                (void)cudaGetLastError();
+            } else {
+                (void)cudaGetLastError();
+            }
         }
     }
     return 1;
