@@ -64,8 +64,19 @@ static inline ds4_f16_t ds4_to_f16(float v) {
     }
     return (ds4_f16_t){h};
 }
-static inline float ds4_f16r(float v) {
-    const ds4_f16_t h = ds4_to_f16(v);
+static inline float ds4_from_f16(ds4_f16_t h) {
+    const uint32_t s = (uint32_t)(h.bits & 0x8000u) << 16;
+    const uint32_t e = (h.bits >> 10) & 31u, m = h.bits & 0x3ffu;
+    uint32_t bits;
+    if (e == 0) bits = m ? s | (112u << 23) | (m << 13) : s;
+    else if (e == 31) bits = s | 0x7f800000u | (m << 13);
+    else bits = s | ((e + 112u) << 23) | (m << 13);
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+#if defined(__aarch64__)
+static inline float ds4_f16r(float v) { return (float)(_Float16)v; }
     const uint32_t s = (uint32_t)(h.bits & 0x8000u) << 16;
     const uint32_t e = (h.bits >> 10) & 31u, m = h.bits & 0x3ffu;
     uint32_t bits;
@@ -1017,7 +1028,7 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
             double dot = 0;
             if (pos > pos0+t) { scores[j] = -INFINITY; continue; }
             for (uint32_t d = 0; d < D; d++)
-                dot += (double)q[((uint64_t)t*H+h)*D+d] * (double)kc[((uint64_t)pos*Hkv+kh)*D+d];
+                dot += (double)q[((uint64_t)t*H+h)*D+d] * (double)ds4_from_f16(kc[((uint64_t)pos*Hkv+kh)*D+d]);
             scores[j] = dot * 0.0625;
             peak = fmax(peak,scores[j]);
         }
@@ -1026,7 +1037,7 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
             if (pos > pos0+t) continue;
             const double weight = exp(scores[j]-peak);
             denom += weight;
-            for (uint32_t d = 0; d < D; d++) acc[d] += weight * (double)vc[((uint64_t)pos*Hkv+kh)*D+d];
+            for (uint32_t d = 0; d < D; d++) acc[d] += weight * (double)ds4_from_f16(vc[((uint64_t)pos*Hkv+kh)*D+d]);
         }
         for (uint32_t d = 0; d < D; d++) {
             const uint64_t i = ((uint64_t)t*H+h)*D+d;
