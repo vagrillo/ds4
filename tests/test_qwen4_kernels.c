@@ -75,18 +75,7 @@ static inline float ds4_from_f16(ds4_f16_t h) {
     memcpy(&out, &bits, 4);
     return out;
 }
-#if defined(__aarch64__)
-static inline float ds4_f16r(float v) { return (float)(_Float16)v; }
-    const uint32_t s = (uint32_t)(h.bits & 0x8000u) << 16;
-    const uint32_t e = (h.bits >> 10) & 31u, m = h.bits & 0x3ffu;
-    uint32_t bits;
-    if (e == 0) bits = m ? s | (112u << 23) | (m << 13) : s;
-    else if (e == 31) bits = s | 0x7f800000u | (m << 13);
-    else bits = s | ((e + 112u) << 23) | (m << 13);
-    float out;
-    memcpy(&out, &bits, 4);
-    return out;
-}
+static inline float ds4_f16r(float v) { return ds4_from_f16(ds4_to_f16(v)); }
 #endif
 
 static void require_ok(int ok, const char *what) {
@@ -1370,7 +1359,7 @@ static void test_router_expansion(arena_t *a, uint32_t NE, uint32_t K, uint32_t 
     int32_t *sel = malloc((uint64_t)T * NS * 4);
     require_ok(ds4_gpu_tensor_read(gsel, 0, sel, (uint64_t)T * NS * 4), "expansion read");
     float *w = download(gw, (uint64_t)T * NS);
-    uint32_t *acc = download(gacc, 1);
+    uint32_t *acc = (uint32_t *)download(gacc, 1);
     double worst = 0.0;
     uint32_t kept_sum = 0;
     for (uint32_t t = 0; t < T; t++) {
