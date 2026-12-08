@@ -112,7 +112,10 @@ const char *ds4_moe_expansion_configure(const ds4_moe_options *opts,
 bool ds4_moe_expansion_active(void) { return g_moe.on; }
 
 uint32_t ds4_moe_expansion_max_slots(void) {
-    return g_moe.on ? g_moe.max_slots : g_moe.k_native;
+    if (g_moe.on) return g_moe.max_slots;
+    /* Without configure() k_native is 0: fall back to the Qwen4 native top-8
+     * so the stock path allocates and routes exactly like upstream. */
+    return g_moe.k_native ? g_moe.k_native : 8u;
 }
 
 static const ds4_moe_band *moe_band_for(uint32_t il) {
@@ -123,9 +126,11 @@ static const ds4_moe_band *moe_band_for(uint32_t il) {
 
 ds4_moe_route_cfg ds4_moe_plan_for_layer(uint32_t il, bool linear_attn,
                                          bool prefill, bool *stats) {
-    ds4_moe_route_cfg cfg = {g_moe.k_native, g_moe.k_native, 0.0f, 0.0f, 0, 0, 0.0f, 0.0f};
+    const uint32_t kn = g_moe.k_native ? g_moe.k_native : 8u;
+    ds4_moe_route_cfg cfg = {kn, kn, 0.0f, 0.0f, 0, 0, 0.0f, 0.0f};
     if (stats) *stats = false;
-    if (!g_moe.on || il >= g_moe.n_layer ||
+    if (!g_moe.on) return cfg;   /* cfg already carries k_native fallback */
+    if (il >= g_moe.n_layer ||
         (g_moe.attn_filter == DS4_MOE_ATTN_LINEAR && !linear_attn) ||
         (g_moe.attn_filter == DS4_MOE_ATTN_FULL && linear_attn) ||
         (prefill && g_moe.no_prefill)) return cfg;
