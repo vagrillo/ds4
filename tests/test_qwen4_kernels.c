@@ -28,6 +28,56 @@ static float frand(void) {
     return ((float)(g_rng & 0xffffffu) / 8388608.0f) - 1.0f;
 }
 
+#if defined(__aarch64__)
+typedef _Float16 ds4_f16_t;
+static inline ds4_f16_t ds4_to_f16(float v) { return (_Float16)v; }
+static inline float ds4_f16r(float v) { return (float)(_Float16)v; }
+#else
+/* x86 hosts have no _Float16: a 2-byte fp16 bit-pattern type with exact
+ * round-to-nearest-even conversions keeps the references identical. */
+typedef struct { uint16_t bits; } ds4_f16_t;
+static inline ds4_f16_t ds4_to_f16(float v) {
+    uint32_t x;
+    memcpy(&x, &v, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xff) - 127 + 15;
+    const uint32_t man = x & 0x7fffff;
+    if (((x >> 23) & 0xff) == 0xff)
+        return (ds4_f16_t){(uint16_t)(sign | 0x7c00u | (man ? 0x200u : 0u))};
+    if (exp >= 16) return (ds4_f16_t){(uint16_t)(sign | 0x7c00u)};
+    uint16_t h;
+    if (exp >= 1) {
+        uint32_t m10 = man >> 13, rem = man & 0x1fff;
+        if (rem > 0x1000u || (rem == 0x1000u && (m10 & 1u))) m10++;
+        if (m10 == 0x800u) { m10 = 0; exp++; }
+        h = (uint16_t)(sign | (uint32_t)(exp << 10) | m10);
+    } else {
+        /* half subnormal: value = m x 2^-24, RNE from the float significand */
+        const uint32_t full = 0x800000u | man;
+        const int sh = 14 - exp;
+        uint32_t m = sh >= 24 ? 0u : full >> sh;
+        const uint32_t rem = sh >= 24 ? (sh == 24 ? (full & 1u) << 22 : 0u) : full & ((1u << sh) - 1u);
+        const uint32_t half = sh >= 1 ? 1u << (sh - 1) : 0u;
+        if (rem > half || (rem == half && (m & 1u))) m++;
+        if (m > 0x3ffu) m = 0x3ffu;
+        h = (uint16_t)(sign | m);
+    }
+    return (ds4_f16_t){h};
+}
+static inline float ds4_f16r(float v) {
+    const ds4_f16_t h = ds4_to_f16(v);
+    const uint32_t s = (uint32_t)(h.bits & 0x8000u) << 16;
+    const uint32_t e = (h.bits >> 10) & 31u, m = h.bits & 0x3ffu;
+    uint32_t bits;
+    if (e == 0) bits = m ? s | (112u << 23) | (m << 13) : s;
+    else if (e == 31) bits = s | 0x7f800000u | (m << 13);
+    else bits = s | ((e + 112u) << 23) | (m << 13);
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+#endif
+
 static void require_ok(int ok, const char *what) {
     if (!ok) {
         fprintf(stderr, "%s failed\n", what);
@@ -886,8 +936,8 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     const uint32_t cap = pos0 + T;
     const uint64_t qn = (uint64_t)T * H * D, kvn = (uint64_t)cap * Hkv * D;
     float *q = rand_vec(qn, 1.0f), *gate = rand_vec(qn, 2.0f);
-    _Float16 *kc = malloc(kvn * 2), *vc = malloc(kvn * 2);
-    for (uint64_t i = 0; i < kvn; i++) { kc[i] = (_Float16)(frand() - 0.5f); vc[i] = (_Float16)(frand() - 0.5f); }
+    ds4_f16_t *kc = malloc(kvn * 2), *vc = malloc(kvn * 2);
+    for (uint64_t i = 0; i < kvn; i++) { kc[i] = ds4_to_f16(frand() - 0.5f); vc[i] = ds4_to_f16(frand() - 0.5f); }
     int32_t *sel = malloc((uint64_t)T * sel_stride * 4);
     uint32_t *cnt = malloc(T * 4);
     uint32_t *blocks = malloc(k_blocks * sizeof(*blocks));
@@ -1013,13 +1063,13 @@ static void test_attn_prefill_partition_case(bool sparse) {
     const uint64_t qn = (uint64_t)T * row, kvn = (uint64_t)(pos0 + T) * Hkv * D;
     const uint64_t scratch_n = 8u * row + 2u * guard;
     float *q = rand_vec(qn, 1.0f), *gate = rand_vec(qn, 2.0f);
-    _Float16 *kc = malloc(kvn * sizeof(*kc)), *vc = malloc(kvn * sizeof(*vc));
+    ds4_f16_t *kc = malloc(kvn * sizeof(*kc)), *vc = malloc(kvn * sizeof(*vc));
     int32_t *sel = sparse ? malloc((uint64_t)T * stride * sizeof(*sel)) : NULL;
     uint32_t *cnt = sparse ? malloc((uint64_t)T * sizeof(*cnt)) : NULL;
     require_ok(q && gate && kc && vc && (!sparse || (sel && cnt)), "prefill partition allocation");
     for (uint64_t i = 0; i < kvn; i++) {
-        kc[i] = (_Float16)(frand() - 0.5f);
-        vc[i] = (_Float16)(frand() - 0.5f);
+        kc[i] = ds4_to_f16(frand() - 0.5f);
+        vc[i] = ds4_to_f16(frand() - 0.5f);
     }
     if (sparse) for (uint32_t t = 0; t < T; t++) {
         const uint32_t pos = pos0 + t, visible = (pos + 1u) / 4u;
@@ -4179,11 +4229,11 @@ static void bench_dispatch(arena_t *a) {
     c.t[30] = ds4_gpu_tensor_alloc(1024ull * 512 * 4);   /* selected, 1024 tokens */
     {   /* 256k K/V caches, 1024 queries, selections: random blocks vs blocks from the last 8k tokens */
         const uint64_t kv_n = 262144ull * 512;
-        _Float16 *kv = malloc(kv_n * 2);
-        for (uint64_t i = 0; i < kv_n; i++) kv[i] = (_Float16)(frand() - 0.5f);
+        ds4_f16_t *kv = malloc(kv_n * 2);
+        for (uint64_t i = 0; i < kv_n; i++) kv[i] = ds4_to_f16(frand() - 0.5f);
         c.t[31] = ds4_gpu_tensor_alloc(kv_n * 2);
         require_ok(c.t[31] && ds4_gpu_tensor_write(c.t[31], 0, kv, kv_n * 2), "k cache write");
-        for (uint64_t i = 0; i < kv_n; i += 7) kv[i] = (_Float16)(frand() - 0.5f);
+        for (uint64_t i = 0; i < kv_n; i += 7) kv[i] = ds4_to_f16(frand() - 0.5f);
         c.t[32] = ds4_gpu_tensor_alloc(kv_n * 2);
         require_ok(c.t[32] && ds4_gpu_tensor_write(c.t[32], 0, kv, kv_n * 2), "v cache write");
         free(kv);
@@ -4236,8 +4286,8 @@ static void bench_dispatch(arena_t *a) {
         for (int i = 0; i < 1024 * 512; i++) q[i] = frand() - 0.5f;
         require_ok(ds4_gpu_tensor_write(c.t[28], 0, q, 1024ull * 512 * 4), "indexer q write");
         free(q);
-        _Float16 *k = malloc(65536ull * 128 * 2);
-        for (int i = 0; i < 65536 * 128; i++) k[i] = (_Float16)(frand() - 0.5f);
+        ds4_f16_t *k = malloc(65536ull * 128 * 2);
+        for (int i = 0; i < 65536 * 128; i++) k[i] = ds4_to_f16(frand() - 0.5f);
         require_ok(c.t[25] && ds4_gpu_tensor_write(c.t[25], 0, k, 65536ull * 128 * 2), "block key write");
         free(k);
     }
@@ -4434,17 +4484,17 @@ static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32
             for (uint32_t f = 0; f < F; f++) {
                 double g = 0, u = 0;
                 for (uint32_t k = 0; k < E; k++) {
-                    double v = (_Float16)x[(uint64_t)t*E+k];
-                    g += (double)(_Float16)(float)gw[((uint64_t)e*F+f)*E+k]*v;
-                    u += (double)(_Float16)(float)uw[((uint64_t)e*F+f)*E+k]*v;
+                    double v = ds4_f16r(x[(uint64_t)t*E+k]);
+                    g += (double)ds4_f16r((float)gw[((uint64_t)e*F+f)*E+k])*v;
+                    u += (double)ds4_f16r((float)uw[((uint64_t)e*F+f)*E+k])*v;
                 }
                 got[n] = mid[((uint64_t)t*NO+s)*F+f]; ref[n++] = silu_d(g)*u;
             }
             for (uint32_t r = 0; r < E; r++) {
                 double v = 0;
                 for (uint32_t k = 0; k < F; k++)
-                    v += (double)(_Float16)(float)dw[((uint64_t)e*E+r)*DF+k]*
-                         (double)(_Float16)mid[((uint64_t)t*NO+s)*F+k];
+                    v += (double)ds4_f16r((float)dw[((uint64_t)e*E+r)*DF+k])*
+                         (double)ds4_f16r(mid[((uint64_t)t*NO+s)*F+k]);
                 got[n] = part[((uint64_t)t*NO+s)*E+r]; ref[n++] = v;
             }
         }
@@ -4491,8 +4541,8 @@ static void test_dense_half_operands(arena_t *a,unsigned type,unsigned K,unsigne
             double z=0,full=0;
             for(unsigned k=0;k<K;k++) {
                 const double xv=patterns[(uint64_t)p*K+k],wv=wr[k];
-                const double xh=(double)(_Float16)(float)(xv/sx[p]);
-                const double wh=type==8?(double)(_Float16)(float)(wv/sw[m]):wv;
+                const double xh=(double)ds4_f16r((float)(xv/sx[p]));
+                const double wh=type==8?(double)ds4_f16r((float)(wv/sw[m])):wv;
                 z+=xh*wh;full+=xv*wv;
             }
             rounded[(uint64_t)p*M+m]=z*sx[p]*sw[m];original[(uint64_t)p*M+m]=full;
