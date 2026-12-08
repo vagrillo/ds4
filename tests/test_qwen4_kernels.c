@@ -31,6 +31,7 @@ static float frand(void) {
 #if defined(__aarch64__)
 typedef _Float16 ds4_f16_t;
 static inline ds4_f16_t ds4_to_f16(float v) { return (_Float16)v; }
+static inline float ds4_from_f16(ds4_f16_t h) { return (float)h; }
 static inline float ds4_f16r(float v) { return (float)(_Float16)v; }
 #else
 /* x86 hosts have no _Float16: a 2-byte fp16 bit-pattern type with exact
