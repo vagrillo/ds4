@@ -2,6 +2,7 @@
 #include "ds4_distributed.h"
 #include "ds4_eval_cases.h"
 #include "ds4_help.h"
+#include "ds4_moe_expansion.h"
 #include "ds4_tp.h"
 
 /* ds4-eval: small built-in benchmark integration test.
@@ -1518,6 +1519,8 @@ static double run_clock_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 }
 
+static ds4_moe_options g_eval_moe;
+
 static int parse_int_arg(const char *s, const char *opt) {
     char *end = NULL;
     long v = strtol(s, &end, 10);
@@ -1761,6 +1764,26 @@ static eval_config parse_options(int argc, char **argv) {
                         "ds4-eval: --simulate-used-memory must be a positive GiB value, e.g. 64GB\n");
                 exit(2);
             }
+                } else if (!strcmp(arg, "--moe-experts")) {
+            g_eval_moe.experts = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-threshold")) {
+            g_eval_moe.expert_threshold = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 10.0f);
+        } else if (!strcmp(arg, "--moe-expert-decay-end")) {
+            g_eval_moe.expert_decay_end = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 0.99f);
+        } else if (!strcmp(arg, "--moe-expert-layer-start")) {
+            g_eval_moe.layer_start = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-layer-end")) {
+            g_eval_moe.layer_end = (uint32_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-attn-filter")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "all")) g_eval_moe.attn_filter = DS4_MOE_ATTN_ALL;
+            else if (!strcmp(v, "full")) g_eval_moe.attn_filter = DS4_MOE_ATTN_FULL;
+            else if (!strcmp(v, "linear")) g_eval_moe.attn_filter = DS4_MOE_ATTN_LINEAR;
+            else { fprintf(stderr, "ds4: --moe-expert-attn-filter wants all, full or linear\n"); exit(2); }
+        } else if (!strcmp(arg, "--moe-no-expert-decay")) {
+            g_eval_moe.no_expert_decay = true;
+        } else if (!strcmp(arg, "--moe-expert-no-prefill")) {
+            g_eval_moe.no_prefill = true;
         } else if (!strcmp(arg, "--prefill-chunk")) {
             int v = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
             if (v <= 0) {
@@ -4810,6 +4833,7 @@ int main(int argc, char **argv) {
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .distributed = cfg.dist,
         .tp = cfg.tp,
+        .moe = g_eval_moe,
     };
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(&cfg.dist, &opt, dist_err, sizeof(dist_err)) != 0) {
