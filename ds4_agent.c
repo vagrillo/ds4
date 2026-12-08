@@ -2,6 +2,7 @@
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
+#include "ds4_moe_expansion.h"
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_prompt_prefix.h"
@@ -949,6 +950,36 @@ static agent_config parse_options(int argc, char **argv) {
                         "ds4-agent: --simulate-used-memory must be a positive GiB value, e.g. 64GB\n");
                 exit(2);
             }
+                } else if (!strcmp(arg, "--moe-experts")) {
+            c.engine.moe.experts = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-threshold")) {
+            c.engine.moe.expert_threshold = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 10.0f);
+        } else if (!strcmp(arg, "--moe-expert-decay-end")) {
+            c.engine.moe.expert_decay_end = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 0.99f);
+        } else if (!strcmp(arg, "--moe-expert-layer-start")) {
+            c.engine.moe.layer_start = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-layer-end")) {
+            c.engine.moe.layer_end = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--moe-expert-attn-filter")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "all")) c.engine.moe.attn_filter = DS4_MOE_ATTN_ALL;
+            else if (!strcmp(v, "full")) c.engine.moe.attn_filter = DS4_MOE_ATTN_FULL;
+            else if (!strcmp(v, "linear")) c.engine.moe.attn_filter = DS4_MOE_ATTN_LINEAR;
+            else { fprintf(stderr, "ds4-agent: --moe-expert-attn-filter wants all, full or linear\n"); exit(2); }
+        } else if (!strcmp(arg, "--moe-no-expert-decay")) {
+            c.engine.moe.no_expert_decay = true;
+        } else if (!strcmp(arg, "--moe-expert-no-prefill")) {
+            c.engine.moe.no_prefill = true;
+        } else if (!strcmp(arg, "--moe-liquid")) {
+            c.engine.moe.liquid = true;
+        } else if (!strcmp(arg, "--moe-liquid-rules")) {
+            snprintf(c.engine.moe.liquid_rules, sizeof(c.engine.moe.liquid_rules), "%s", need_arg(&i, argc, argv, arg));
+        } else if (!strcmp(arg, "--moe-liquid-index")) {
+            const char *v = need_arg(&i, argc, argv, arg);
+            if (!strcmp(v, "tail_rel")) c.engine.moe.liquid_index = DS4_MOE_LIQUID_TAIL_REL;
+            else if (!strcmp(v, "tail")) c.engine.moe.liquid_index = DS4_MOE_LIQUID_TAIL;
+            else if (!strcmp(v, "entropy")) c.engine.moe.liquid_index = DS4_MOE_LIQUID_ENTROPY;
+            else { fprintf(stderr, "ds4-agent: --moe-liquid-index wants tail_rel, tail or entropy\n"); exit(2); }
         } else if (!strcmp(arg, "--prefill-chunk")) {
             int v = parse_int(need_arg(&i, argc, argv, arg), arg);
             if (v <= 0) {
