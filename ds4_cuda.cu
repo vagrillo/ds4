@@ -4061,6 +4061,15 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
     } else {
         fprintf(stderr, "ds4: CUDA host registration skipped: %s\n", cudaGetErrorString(err));
         (void)cudaGetLastError();
+        /* Unified-memory platforms (GB10/DGX Spark) reject cudaHostRegister
+         * because the host pointer IS the device pointer already: fall back
+         * to direct addressing so the weight() lookups stay valid. */
+        if (err == cudaErrorNotSupported) {
+            g_model_device_base = (const char *)model_map;
+            g_model_registered = 1;
+            fprintf(stderr, "ds4: CUDA unified memory: using host pointer as device base (%.2f GiB)\n",
+                    (double)model_size / 1073741824.0);
+        }
     }
     return 1;
 }
