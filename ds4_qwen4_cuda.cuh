@@ -408,7 +408,10 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         const unsigned signs = sign_table ? sign_table[si] : cuda_ksigns_iq2xs[si];
         float v = (float)((grid >> (8 * (j & 7))) & 255);
         if (signs & (1u << (j & 7))) v = -v;
-        return dev_f16_to_f32(b->d) * (.5f + (signs_scale >> 28)) * .25f * v;
+        /* Guard against inf/nan scale (f16 max is 65504; larger scales become inf). */
+        float scale = dev_f16_to_f32(b->d);
+        if (!isfinite(scale)) scale = copysignf(65504.0f, scale);
+        return scale * (.5f + (signs_scale >> 28)) * .25f * v;
     }
     return 0;
 }
@@ -777,8 +780,18 @@ __global__ void matrix(float *out, const float *x, const char *w0, const char *w
             __syncthreads();
             #pragma unroll
             for (unsigned k = 0; k < 32; k++) {
-                acc += a[r][k] * v[c][k];
-                if (EXPERT && !DOWN) up += b[r][k] * v[c][k];
+                float aval = a[r][k];
+                float bval = b[r][k];
+#if TYPE == 16
+                /* Handle inf/nan from IQ2_XXS dequantization (scale can be inf in f16).
+                 * Clamp to safe range to prevent fp32 overflow in accumulation. */
+                if (!isfinite(aval)) aval = copysignf(65504.0f, aval);
+                if (!isfinite(bval)) bval = copysignf(65504.0f, bval);
+                aval = fmaxf(-65504.0f, fminf(65504.0f, aval));
+                bval = fmaxf(-65504.0f, fminf(65504.0f, bval));
+#endif
+                acc += aval * v[c][k];
+                if (EXPERT && !DOWN) up += bval * v[c][k];
             }
             __syncthreads();
         }
